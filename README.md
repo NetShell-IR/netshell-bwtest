@@ -23,7 +23,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/NetShell-IR/netshell-bwtest/ma
 It prints the connect code:
 
 ```
- netshell-bwtest 2.0.2 · server · @NetShell_IR
+ netshell-bwtest 2.0.3 · server · @NetShell_IR
  ────────────────────────────────────────────────────────────
   IP         10.77.0.2
   Ports      5201 main · 443 common · 42162 high  (tcp+udp)
@@ -53,7 +53,7 @@ You can also run it with no arguments for a small menu (Server / Client / Settin
 ## What you see while it runs
 
 ```
- netshell-bwtest 2.0.2 · client → 10.77.0.2 · normal profile · @NetShell_IR
+ netshell-bwtest 2.0.3 · client → 10.77.0.2 · normal profile · @NetShell_IR
 
  ✓ Latency       40.4 ms · jitter 0.2 ms · loss 0.0%
  ⚠ TCP download  1 stream 354 Mbit/s · 4 streams 728 Mbit/s · ping +1.3 ms under load
@@ -117,6 +117,11 @@ This report is from a real run in the test lab: a 40 ms RTT, 1 Gbit/s path where
 - Server and client live lines never wrap: compact server line, cursor hidden and autowrap off while live, width refreshed on terminal resize.
 - Clear MSS clamp values for direct and WireGuard-tunnel traffic.
 - Rates of 1000 Mbit/s and more are shown in Gbit/s. Streaming grade no longer punishes a fast link for normal second-to-second variation.
+
+## What changed in 2.0.3
+
+- Bufferbloat uses a fresh idle ping burst (6 pings) taken right before each load phase. The baseline is the 10th percentile of that burst (or of the initial latency, whichever is lower), and the under-load value is the median. The Latency line shows the median and the minimum.
+- When one TCP flow looks slow enough to suggest per-flow shaping, the single-flow test is repeated once (5 s) and the better result is used. It is flagged only if it is still slow, and the verdict says "(confirmed by a repeat)".
 
 ## What changed in 2.0.2
 
@@ -182,7 +187,7 @@ With a plain IP, the client uses ports 5201 and 8080 (or `--port` / `--ws-port`)
 ## Menu
 
 ```
- netshell-bwtest 2.0.2 · @NetShell_IR
+ netshell-bwtest 2.0.3 · @NetShell_IR
 
    1  Server       run this on the foreign server
  ▸ 2  Client       test against a server (code or IP)

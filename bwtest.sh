@@ -2,7 +2,7 @@
 set -euo pipefail
 shopt -s extglob
 
-readonly VERSION="2.0.2"
+readonly VERSION="2.0.3"
 readonly PROG="netshell-bwtest"
 readonly WST_REPO="https://github.com/erebe/wstunnel"
 readonly WST_FALLBACK_VERSION="10.4.4"
@@ -1352,31 +1352,48 @@ tcp_sampler() {
 
 lat_parse() {
   awk '
-    /time=/ { v = $0; sub(/.*time=/, "", v); sub(/ .*/, "", v); v += 0; n++; s += v; if (n == 1 || v < mn) mn = v; if (v > mx) mx = v; if (n > 1) { d = v - last; if (d < 0) d = -d; js += d }; last = v }
+    /time=/ { v = $0; sub(/.*time=/, "", v); sub(/ .*/, "", v); v += 0; n++; a[n] = v; s += v; if (n == 1 || v < mn) mn = v; if (v > mx) mx = v; if (n > 1) { d = v - last; if (d < 0) d = -d; js += d }; last = v }
     /^lost/ { lost++ }
     /packets transmitted/ { tx = $1 }
     END {
       if (tx == "") tx = n + lost
       loss = (tx > 0) ? 100 * (tx - n) / tx : 100
       if (loss < 0) loss = 0
-      printf "%d %.2f %.2f %.2f %.2f %.1f\n", n, (n ? s / n : 0), mn, mx, (n > 1 ? js / (n - 1) : 0), loss
+      if (n > 0) {
+        for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) if (a[j] < a[i]) { t = a[i]; a[i] = a[j]; a[j] = t }
+        med = (n % 2) ? a[(n + 1) / 2] : (a[n / 2] + a[n / 2 + 1]) / 2
+        k = int((n - 1) * 0.1) + 1
+        p10 = a[k]
+      } else { med = 0; p10 = 0 }
+      printf "%d %.2f %.2f %.2f %.2f %.1f %.2f %.2f\n", n, (n ? s / n : 0), mn, mx, (n > 1 ? js / (n - 1) : 0), loss, med, p10
     }' "$1"
 }
 
-bloat_measure() {
-  local d="$1" lf="$2" n avg mn mx jit loss mode base="" nb
-  mode="${LAT_MODE}"
-  if [[ ${mode} == tcp ]]; then
-    base="$(rget lat.avg 0)"
+idle_ping() {
+  local out="$1" n avg mn mx jit loss med p10
+  if [[ ${LAT_MODE} == icmp ]]; then
+    ping -n -c 6 -i 0.2 -W 1 "${T_HOST}" >"${out}" 2>&1 || true
+  else
+    tcp_sampler 2 >"${out}" 2>&1 || true
   fi
-  read -r n avg mn mx jit loss <<<"$(lat_parse "${lf}")"
+  read -r n avg mn mx jit loss med p10 <<<"$(lat_parse "${out}")"
+  IDLE_P10=""
+  if ((n >= 3)); then
+    IDLE_P10="${p10}"
+  fi
+}
+
+bloat_measure() {
+  local d="$1" lf="$2" n avg mn mx jit loss mode base="" nb med p10 loaded
+  mode="${LAT_MODE}"
+  read -r n avg mn mx jit loss med p10 <<<"$(lat_parse "${lf}")"
   if [[ ${LAT_MODE} == icmp ]] && { ((n < 5)) || cmp_num "${loss}" ge 60; }; then
     if [[ -s ${lf}.tcp ]]; then
-      read -r n avg mn mx jit loss <<<"$(lat_parse "${lf}.tcp")"
+      read -r n avg mn mx jit loss med p10 <<<"$(lat_parse "${lf}.tcp")"
       if ((n >= 5)); then
         step_phase "ICMP is rate limited under load, timing TCP connects instead"
         tcp_sampler 2 >"${lf}.idle" 2>&1 || true
-        read -r nb base _ <<<"$(lat_parse "${lf}.idle")"
+        read -r nb base _ _ _ _ _ _ <<<"$(lat_parse "${lf}.idle")"
         if ((nb < 3)); then
           base=""
         fi
@@ -1388,15 +1405,26 @@ bloat_measure() {
     rset "bloat.${d}.na" "no ping replies under load"
     return 0
   fi
+  loaded="${med}"
   if [[ ${mode} == icmp ]]; then
+    IDLE_P10="$(rget "bloat.${d}.pre_p10")"
+    if [[ -n ${IDLE_P10} ]]; then
+      base="${IDLE_P10}"
+    else
+      base="$(rget lat.p10 "$(rget lat.min 0)")"
+    fi
+    if cmp_num "$(rget lat.p10 0)" gt 0 && cmp_num "$(rget lat.p10 0)" lt "${base}"; then
+      base="$(rget lat.p10)"
+    fi
+  elif [[ -z ${base} ]]; then
     base="$(rget lat.avg 0)"
   fi
   rset "bloat.${d}.n" "${n}"
   rset "bloat.${d}.mode" "${mode}"
   rset "bloat.${d}.base" "${base}"
-  rset "bloat.${d}.loaded" "${avg}"
+  rset "bloat.${d}.loaded" "${loaded}"
   rset "bloat.${d}.max" "${mx}"
-  rset "bloat.${d}.inc" "$(awk -v a="${avg}" -v b="${base}" 'BEGIN { d = a - b; if (d < 0) d = 0; printf "%.1f", d }')"
+  rset "bloat.${d}.inc" "$(awk -v a="${loaded}" -v b="${base}" 'BEGIN { d = a - b; if (d < 0) d = 0; printf "%.1f", d }')"
 }
 
 bloat_txt() {
@@ -1484,7 +1512,7 @@ test_latency() {
     sleep 0.25
   done
   wait "${pid}" 2>/dev/null || true
-  read -r n avg mn mx jit loss <<<"$(lat_parse "${f}")"
+  read -r n avg mn mx jit loss med p10 <<<"$(lat_parse "${f}")"
   if ((n == 0)); then
     LAT_MODE="tcp"
     lat_pick_port
@@ -1494,7 +1522,7 @@ test_latency() {
       sleep 0.25
     done
     lat_wait
-    read -r n avg mn mx jit loss <<<"$(lat_parse "${f}")"
+    read -r n avg mn mx jit loss med p10 <<<"$(lat_parse "${f}")"
   fi
   if ((n == 0)); then
     rset lat.ok 0
@@ -1503,8 +1531,12 @@ test_latency() {
   fi
   rset lat.ok 1
   rset lat.mode "${LAT_MODE}"
+  if cmp_num "${med:-0}" gt 0; then
+    avg="${med}"
+  fi
   rset lat.avg "${avg}"
   rset lat.min "${mn}"
+  rset lat.p10 "${p10:-${mn}}"
   rset lat.max "${mx}"
   rset lat.jitter "${jit}"
   rset lat.loss "${loss}"
@@ -1514,7 +1546,7 @@ test_latency() {
   fi
   local how=""
   [[ ${LAT_MODE} == tcp ]] && how=" ${C_DIM}(tcp connect)${C_RESET}"
-  step_end "${st}" "$(calc "${avg}" 1) ms ${G_DOT} jitter $(calc "${jit}" 1) ms ${G_DOT} loss ${loss}%${how}"
+  step_end "${st}" "$(calc "${avg}" 1) ms ${G_DOT} min $(calc "${mn}" 1) ms ${G_DOT} jitter $(calc "${jit}" 1) ms ${G_DOT} loss ${loss}%${how}"
 }
 
 test_tcp() {
@@ -1533,6 +1565,8 @@ test_tcp() {
   step_phase "${PAR} streams + ping under load"
   local lf="${WORK}/lat-${d}"
   if [[ $(rget lat.ok 0) == 1 ]]; then
+    idle_ping "${lf}.pre"
+    rset "bloat.${d}.pre_p10" "${IDLE_P10}"
     lat_start "$((DUR + OMIT))" "${lf}"
   fi
   if ipf "${T_HOST}" "${T_MAIN}" "${DUR}" tcp "${PAR}" ${oa[@]+"${oa[@]}"} ${ra[@]+"${ra[@]}"}; then
@@ -1551,6 +1585,15 @@ test_tcp() {
   fi
   single="$(rget "tcp.${d}.single")"
   multi="$(rget "tcp.${d}.multi")"
+  if [[ -n ${single} && -n ${multi} ]] && perflow_real "${single}" "${multi}"; then
+    step_phase "1 stream again (confirming)"
+    if ipf "${T_HOST}" "${T_MAIN}" 5 tcp 1 ${ra[@]+"${ra[@]}"} && cmp_num "${RES_MBPS}" gt "${single}"; then
+      rset "tcp.${d}.single_first" "${single}"
+      single="${RES_MBPS}"
+      rset "tcp.${d}.single" "${single}"
+    fi
+    rset "tcp.${d}.single_confirmed" 1
+  fi
   if [[ -z ${single} && -z ${multi} ]]; then
     step_end bad "failed: $(rget "tcp.${d}.single_err" "$(rget "tcp.${d}.multi_err")")"
     return 0
@@ -2165,7 +2208,7 @@ compute_verdicts() {
       if cmp_num "$(rget "udp.${d}.lowloss" 0)" ge 0.5; then
         add_verdict WARN "Each TCP flow is limited by packet loss on ${w} (1 stream $(fmt_rate "${s}") vs ${PAR} streams $(fmt_rate "${m}"), UDP loss $(calc "$(rget "udp.${d}.lowloss" 0)" 1)%). Fix the loss first; BBR helps meanwhile."
       elif perflow_real "${s}" "${m}"; then
-        add_verdict WARN "Per-flow shaping on ${w}: one TCP flow gets $(fmt_rate "${s}") but ${PAR} flows get $(fmt_rate "${m}") (x$(ratio "${m}" "${s}")). Use several parallel connections or a UDP transport."
+        add_verdict WARN "Per-flow shaping on ${w}: one TCP flow gets $(fmt_rate "${s}") but ${PAR} flows get $(fmt_rate "${m}") (x$(ratio "${m}" "${s}")). Use several parallel connections or a UDP transport$( [[ $(rget "tcp.${d}.single_confirmed" 0) == 1 ]] && printf ' (confirmed by a repeat)' )."
       else
         add_verdict INFO "One TCP flow on ${w} gets $(fmt_rate "${s}") vs $(fmt_rate "${m}") with ${PAR} flows (x$(ratio "${m}" "${s}")), but one flow is not slow here (a 4 MB TCP window at $(calc "$(rget lat.avg 0)" 0) ms RTT allows about $(fmt_rate "$(bdp_txt)")). This is TCP window / RTT behaviour, not per-flow shaping."
       fi
@@ -2246,9 +2289,9 @@ compute_verdicts() {
     if has "bloat.${d}.inc"; then
       r="$(rget "bloat.${d}.inc")"
       if cmp_num "${r}" ge 100; then
-        add_verdict BAD "Severe bufferbloat under ${w} load: ping $(calc "$(rget lat.avg)" 1) -> $(calc "$(rget "bloat.${d}.loaded")" 1) ms (+${r}). Use fq_codel/cake or shape slightly below line rate."
+        add_verdict BAD "Severe bufferbloat under ${w} load: ping $(calc "$(rget "bloat.${d}.base")" 1) -> $(calc "$(rget "bloat.${d}.loaded")" 1) ms (+${r}). Use fq_codel/cake or shape slightly below line rate."
       elif cmp_num "${r}" ge 30; then
-        add_verdict WARN "Bufferbloat under ${w} load: ping $(calc "$(rget lat.avg)" 1) -> $(calc "$(rget "bloat.${d}.loaded")" 1) ms (+${r}). Use fq_codel/cake or shape slightly below line rate."
+        add_verdict WARN "Bufferbloat under ${w} load: ping $(calc "$(rget "bloat.${d}.base")" 1) -> $(calc "$(rget "bloat.${d}.loaded")" 1) ms (+${r}). Use fq_codel/cake or shape slightly below line rate."
       fi
     fi
   done
@@ -2442,7 +2485,7 @@ print_report() {
   say " ${C_BOLD}Report${C_RESET} ${C_DIM}${rule:0:57}${C_RESET}"
   rline "Server" "${T_HOST} ${G_DOT} ${PROFILE} profile ${G_DOT} $(rget meta.seconds) s ${G_DOT} $(rget meta.time)"
   if [[ $(rget lat.ok 0) == 1 ]]; then
-    rline "Latency" "$(calc "$(rget lat.avg)" 1) ms ${G_DOT} jitter $(calc "$(rget lat.jitter)" 1) ms ${G_DOT} loss $(rget lat.loss)%"
+    rline "Latency" "$(calc "$(rget lat.avg)" 1) ms (min $(calc "$(rget lat.min)" 1)) ${G_DOT} jitter $(calc "$(rget lat.jitter)" 1) ms ${G_DOT} loss $(rget lat.loss)%"
   else
     rline "Latency" "no reply"
   fi

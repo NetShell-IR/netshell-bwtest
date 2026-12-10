@@ -1,0 +1,47 @@
+
+netshell-bwtest 1.1.0  target 10.77.0.2  2026-12-10 18:46:01 +0330
+------------------------------------------------------------------------
+Latency   min/avg/max 60.282/60.432/60.717 ms   jitter 0.141 ms   loss 0.0%
+
+TCP throughput (Mbit/s)
+  test                     upload   download    retr up  retr down
+  1 stream                  18.98      53.48         12          0
+  4 streams                 19.19      76.28          7          4
+  bbr (1 stream)                -        n/a          -          -
+  cubic (1 stream)              -      52.70          -          0
+
+UDP rate ladder (payload 1200 B)
+  target      up recv      loss    jitter    down recv      loss    jitter
+  10M            9.71     0.00%   0.113ms        10.01     0.00%   0.102ms
+  50M           18.77    60.35%   0.088ms        50.00     0.00%   0.002ms
+  100M              -         -         -        77.29    21.42%   0.021ms
+  max rate with loss < 1%:  up 10 Mbit/s   down 50 Mbit/s
+
+UDP packet-size probe (loss at 5 Mbit/s)
+  payload B        upload   download
+  1200              0.00%      0.00%
+  1350              0.00%      0.00%
+  1400              0.00%      0.00%
+  1450              0.00%      0.00%
+  1472              0.00%      0.00%
+  up: all tested sizes clean (largest 1472 B)
+  down: all tested sizes clean (largest 1472 B)
+
+WebSocket vs raw TCP (1 stream, Mbit/s)
+  test                     upload   download
+  raw TCP                   18.98      53.48
+  wstunnel (WS)             18.95      47.97
+  wstunnel client CPU          0%         2%
+
+Bufferbloat (ping latency under load)
+  load            idle ms  loaded ms     max ms   increase
+  upload           60.432    103.921    111.916      +43.5
+  download         60.432     69.380     72.828       +8.9
+
+Verdict
+ [WARN] Asymmetric path: download reaches 76.28 Mbit/s but upload only 19.19 Mbit/s (x4.0 slower). The two directions are routed or limited differently.
+ [INFO] Highest UDP rate with loss under 1%: upload 10, download 50 (Mbit/s).
+ [INFO] WebSocket overhead is small on download (47.97 vs 53.48 Mbit/s raw TCP).
+ [INFO] WebSocket overhead is small on upload (18.95 vs 18.98 Mbit/s raw TCP).
+ [WARN] Bufferbloat under upload load: latency rises from 60.432 ms to 103.921 ms (+43.5 ms). Use fq_codel/cake (SQM) or a shaper slightly below line rate on the bottleneck.
+------------------------------------------------------------------------

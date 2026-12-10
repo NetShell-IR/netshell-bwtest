@@ -1,0 +1,47 @@
+
+netshell-bwtest 1.0.0  target 10.77.0.2  2026-12-10 17:15:26 +0330
+------------------------------------------------------------------------
+Latency   min/avg/max 10.251/10.393/10.607 ms   jitter 0.118 ms   loss 0.0%
+
+TCP throughput (Mbit/s)
+  test                     upload   download    retr up  retr down
+  1 stream                  38.40      38.27          0          0
+  4 streams                 38.39      38.01          0          0
+  bbr (1 stream)                -        n/a          -          -
+  cubic (1 stream)              -      38.27          -          0
+
+UDP rate ladder (payload 1200 B)
+  target      up recv      loss    jitter    down recv      loss    jitter
+  10M            9.95     0.00%   0.059ms        10.00     0.00%   0.072ms
+  50M           38.47    10.85%   0.098ms        38.64     7.33%   0.071ms
+  100M          38.46    55.43%   0.044ms        38.64    61.56%   0.028ms
+  max rate with loss < 1%:  up 10 Mbit/s   down 10 Mbit/s
+
+UDP packet-size probe (loss at 5 Mbit/s)
+  payload B        upload   download
+  1200              0.00%      0.00%
+  1350              0.00%      0.00%
+  1400              0.00%      0.00%
+  1450              0.00%      0.00%
+  1472              0.00%      0.00%
+  up: all tested sizes clean (largest 1472 B)
+  down: all tested sizes clean (largest 1472 B)
+
+WebSocket vs raw TCP (1 stream, Mbit/s)
+  test                     upload   download
+  raw TCP                   38.40      38.27
+  wstunnel (WS)             38.09      38.27
+  wstunnel client CPU          0%         2%
+
+Bufferbloat (ping latency under load)
+  load            idle ms  loaded ms     max ms   increase
+  upload           10.393    199.992    270.312     +189.6
+  download         10.393    217.479    287.698     +207.1
+
+Verdict
+ [INFO] Highest UDP rate with loss under 1%: upload 10 Mbit/s, download 10 Mbit/s.
+ [INFO] WebSocket overhead is small on download (38.27 vs 38.27 Mbit/s raw TCP).
+ [INFO] WebSocket overhead is small on upload (38.09 vs 38.40 Mbit/s raw TCP).
+ [BAD]  Bufferbloat under upload load: latency rises from 10.393 ms to 199.992 ms (+189.6 ms). Use fq_codel/cake (SQM) or a shaper slightly below line rate on the bottleneck.
+ [BAD]  Bufferbloat under download load: latency rises from 10.393 ms to 217.479 ms (+207.1 ms). Use fq_codel/cake (SQM) or a shaper slightly below line rate on the bottleneck.
+------------------------------------------------------------------------

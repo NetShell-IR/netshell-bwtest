@@ -1,0 +1,94 @@
+[*] checking server 10.77.0.2:5201
+[*] idle latency (ping)
+    rtt min/avg/max 10.257/10.532/10.933 ms, loss 0.0%
+[*] TCP single stream upload
+    failed: stalled: no data transferred
+[*] TCP 4 streams upload
+    failed: stalled: no data transferred
+[*] TCP single stream download
+    failed: stalled: no data transferred
+[*] TCP 4 streams download
+    failed: stalled: no data transferred
+[*] TCP bbr download
+    failed: unable to set TCP_CONGESTION: Supplied congestion control algorithm not supported on this host
+[*] TCP cubic download
+    failed: stalled: no data transferred
+[*] UDP upload packet size 1200 B
+    loss 0.00%
+[*] UDP upload packet size 1350 B
+    loss 0.00%
+[*] UDP upload packet size 1400 B
+    loss 100.00%, confirming
+    loss 100.00%
+[*] UDP upload refining packet size 1375 B
+    loss 100.00%, confirming
+    loss 100.00%
+[*] UDP upload refining packet size 1362 B
+    loss 0.00%
+[*] UDP upload refining packet size 1368 B
+    loss 0.00%
+[*] UDP upload refining packet size 1371 B
+    loss 0.00%
+[*] UDP download packet size 1200 B
+    loss 0.00%
+[*] UDP download packet size 1350 B
+    loss 0.00%
+[*] UDP download packet size 1400 B
+    loss 100.00%, confirming
+    loss 100.00%
+[*] UDP download refining packet size 1375 B
+    loss 100.00%, confirming
+    loss 100.00%
+[*] UDP download refining packet size 1362 B
+    loss 0.00%
+[*] UDP download refining packet size 1368 B
+    loss 0.00%
+[*] UDP download refining packet size 1371 B
+    loss 0.00%
+[*] UDP upload at 10 Mbit/s
+    got 9.95 Mbit/s, loss 0.00%, jitter 0.075 ms
+[*] UDP upload at 50 Mbit/s
+    got 49.73 Mbit/s, loss 0.00%, jitter 0.001 ms
+[*] UDP upload at 100 Mbit/s
+    got 99.46 Mbit/s, loss 0.00%, jitter 0.001 ms
+[*] UDP download at 10 Mbit/s
+    got 10.00 Mbit/s, loss 0.00%, jitter 0.005 ms
+[*] UDP download at 50 Mbit/s
+    got 50.00 Mbit/s, loss 0.00%, jitter 0.004 ms
+[*] UDP download at 100 Mbit/s
+    got 99.29 Mbit/s, loss 0.00%, jitter 0.427 ms
+
+netshell-bwtest 1.0.0  target 10.77.0.2  2026-12-10 17:23:11 +0330
+------------------------------------------------------------------------
+Latency   min/avg/max 10.257/10.532/10.933 ms   jitter 0.206 ms   loss 0.0%
+
+TCP throughput (Mbit/s)
+  test                     upload   download    retr up  retr down
+  1 stream                   FAIL       FAIL          -          -
+  4 streams                  FAIL       FAIL          -          -
+  bbr (1 stream)                -        n/a          -          -
+  cubic (1 stream)              -        n/a          -          -
+
+UDP rate ladder (payload 1200 B)
+  target      up recv      loss    jitter    down recv      loss    jitter
+  10M            9.95     0.00%   0.075ms        10.00     0.00%   0.005ms
+  50M           49.73     0.00%   0.001ms        50.00     0.00%   0.004ms
+  100M          99.46     0.00%   0.001ms        99.29     0.00%   0.427ms
+  max rate with loss < 1%:  up 100 Mbit/s   down 100 Mbit/s
+
+UDP packet-size probe (loss at 5 Mbit/s)
+  payload B        upload   download
+  1200              0.00%      0.00%
+  1350              0.00%      0.00%
+  1400            100.00%    100.00%
+  1450                  -          -
+  1472                  -          -
+  up: largest clean 1371 B, first dropped 1375 B  <- black hole
+  down: largest clean 1371 B, first dropped 1375 B  <- black hole
+
+Verdict
+ [BAD]  TCP upload test failed or stalled (stalled: no data transferred). Check the firewall and the server; an MTU black hole or heavy loss can also freeze TCP.
+ [BAD]  TCP download test failed or stalled (stalled: no data transferred). Check the firewall and the server; an MTU black hole or heavy loss can also freeze TCP.
+ [BAD]  MTU black hole on the upload+download path: UDP payloads up to 1371 bytes pass, 1375 bytes and larger are dropped. Keep IP packets under 1399 bytes: set the interface MTU to about 1390 (subtract the overhead if it is inside a tunnel: WireGuard about 60, udp2raw more) and clamp TCP: iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1359
+ [INFO] Highest UDP rate with loss under 1%: upload 100 Mbit/s, download 100 Mbit/s.
+------------------------------------------------------------------------

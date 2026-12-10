@@ -1,0 +1,51 @@
+
+netshell-bwtest 1.0.0  target 10.77.0.2  2026-12-10 17:13:49 +0330
+------------------------------------------------------------------------
+Latency   min/avg/max 40.206/40.387/40.700 ms   jitter 0.151 ms   loss 0.0%
+
+TCP throughput (Mbit/s)
+  test                     upload   download    retr up  retr down
+  1 stream                  12.46      12.58          6          7
+  4 streams                 37.36      41.42         17         20
+  bbr (1 stream)                -        n/a          -          -
+  cubic (1 stream)              -      12.06          -          5
+
+UDP rate ladder (payload 1200 B)
+  target      up recv      loss    jitter    down recv      loss    jitter
+  10M            9.80     0.00%   0.145ms        10.00     0.00%   0.107ms
+  50M           49.00     0.00%   0.003ms        50.00     0.00%   0.003ms
+  100M          98.00     0.00%   0.003ms       100.02     0.00%   0.001ms
+  max rate with loss < 1%:  up 100 Mbit/s   down 100 Mbit/s
+
+UDP packet-size probe (loss at 5 Mbit/s)
+  payload B        upload   download
+  1200              0.00%      0.00%
+  1350              0.00%      0.00%
+  1400              0.00%      0.00%
+  1450              0.00%      0.00%
+  1472              0.00%      0.00%
+  up: all tested sizes clean (largest 1472 B)
+  down: all tested sizes clean (largest 1472 B)
+
+WebSocket vs raw TCP (1 stream, Mbit/s)
+  test                     upload   download
+  raw TCP                   12.46      12.58
+  wstunnel (WS)              8.04       9.44
+  wstunnel client CPU          0%         1%
+
+Bufferbloat (ping latency under load)
+  load            idle ms  loaded ms     max ms   increase
+  upload           40.387     40.330     40.668       -0.1
+  download         40.387     40.560     43.130       +0.2
+
+Verdict
+ [WARN] Per-flow shaping or DPI suspected on upload: 4 parallel streams reach 37.36 Mbit/s but a single stream only 12.71 Mbit/s (x2.9). Use several parallel connections, or check whether the ISP throttles single flows.
+ [INFO] On upload UDP passes cleanly at 100 Mbit/s while one TCP flow only gets 12.71 Mbit/s: the limit is applied to TCP flows, not to the link.
+ [INFO] With 40.387 ms RTT and few retransmits, the single-stream limit may just be the TCP window: try BBR and larger net.ipv4.tcp_rmem / tcp_wmem.
+ [WARN] Per-flow shaping or DPI suspected on download: 4 parallel streams reach 41.42 Mbit/s but a single stream only 12.58 Mbit/s (x3.3). Use several parallel connections, or check whether the ISP throttles single flows.
+ [INFO] On download UDP passes cleanly at 100 Mbit/s while one TCP flow only gets 12.58 Mbit/s: the limit is applied to TCP flows, not to the link.
+ [INFO] With 40.387 ms RTT and few retransmits, the single-stream limit may just be the TCP window: try BBR and larger net.ipv4.tcp_rmem / tcp_wmem.
+ [INFO] Highest UDP rate with loss under 1%: upload 100 Mbit/s, download 100 Mbit/s.
+ [INFO] WebSocket overhead is small on download (9.44 vs 12.58 Mbit/s raw TCP).
+ [INFO] WebSocket overhead is small on upload (8.04 vs 12.71 Mbit/s raw TCP).
+------------------------------------------------------------------------

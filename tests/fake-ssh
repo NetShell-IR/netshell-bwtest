@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+NS="${FAKE_SSH_NS:-bwt-s}"
+while (($# > 0)); do
+  case "$1" in
+    -O)
+      exit 0
+      ;;
+    -o | -p | -i)
+      shift 2
+      ;;
+    -*)
+      shift
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+shift
+exec ip netns exec "${NS}" bash -c "$*"

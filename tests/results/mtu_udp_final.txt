@@ -1,0 +1,73 @@
+[*] checking server 10.77.0.2:5201
+[*] idle latency (ping)
+    rtt min/avg/max 10.245/10.444/10.818 ms, loss 0.0%
+[*] UDP upload packet size 1200 B
+    loss 0.00%
+[*] UDP upload packet size 1350 B
+    loss 0.00%
+[*] UDP upload packet size 1400 B
+    loss 100.00%, confirming
+    loss 100.00%
+[*] UDP upload refining packet size 1375 B
+    loss 100.00%, confirming
+    loss 100.00%
+[*] UDP upload refining packet size 1362 B
+    loss 0.00%
+[*] UDP upload refining packet size 1368 B
+    loss 0.00%
+[*] UDP upload refining packet size 1371 B
+    loss 0.00%
+[*] UDP download packet size 1200 B
+    loss 0.00%
+[*] UDP download packet size 1350 B
+    loss 0.00%
+[*] UDP download packet size 1400 B
+    loss 100.00%, confirming
+    loss 100.00%
+[*] UDP download refining packet size 1375 B
+    loss 100.00%, confirming
+    loss 100.00%
+[*] UDP download refining packet size 1362 B
+    loss 0.00%
+[*] UDP download refining packet size 1368 B
+    loss 0.00%
+[*] UDP download refining packet size 1371 B
+    loss 0.00%
+[*] UDP upload at 10 Mbit/s
+    got 9.95 Mbit/s, loss 0.00%, jitter 0.061 ms
+[*] UDP upload at 50 Mbit/s
+    got 49.72 Mbit/s, loss 0.00%, jitter 0.012 ms
+[*] UDP upload at 100 Mbit/s
+    got 99.45 Mbit/s, loss 0.00%, jitter 0.004 ms
+[*] UDP download at 10 Mbit/s
+    got 10.00 Mbit/s, loss 0.00%, jitter 0.094 ms
+[*] UDP download at 50 Mbit/s
+    got 50.01 Mbit/s, loss 0.00%, jitter 0.003 ms
+[*] UDP download at 100 Mbit/s
+    got 100.00 Mbit/s, loss 0.00%, jitter 0.005 ms
+
+netshell-bwtest 1.0.0  target 10.77.0.2  2026-12-10 17:21:19 +0330
+------------------------------------------------------------------------
+Latency   min/avg/max 10.245/10.444/10.818 ms   jitter 0.150 ms   loss 0.0%
+
+UDP rate ladder (payload 1200 B)
+  target      up recv      loss    jitter    down recv      loss    jitter
+  10M            9.95     0.00%   0.061ms        10.00     0.00%   0.094ms
+  50M           49.72     0.00%   0.012ms        50.01     0.00%   0.003ms
+  100M          99.45     0.00%   0.004ms       100.00     0.00%   0.005ms
+  max rate with loss < 1%:  up 100 Mbit/s   down 100 Mbit/s
+
+UDP packet-size probe (loss at 5 Mbit/s)
+  payload B        upload   download
+  1200              0.00%      0.00%
+  1350              0.00%      0.00%
+  1400            100.00%    100.00%
+  1450                  -          -
+  1472                  -          -
+  up: largest clean 1371 B, first dropped 1375 B  <- black hole
+  down: largest clean 1371 B, first dropped 1375 B  <- black hole
+
+Verdict
+ [BAD]  MTU black hole on the upload+download path: UDP payloads up to 1371 bytes pass, 1375 bytes and larger are dropped. Keep IP packets under 1399 bytes: set the interface MTU to about 1390 (subtract the overhead if it is inside a tunnel: WireGuard about 60, udp2raw more) and clamp TCP: iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1359
+ [INFO] Highest UDP rate with loss under 1%: upload 100 Mbit/s, download 100 Mbit/s.
+------------------------------------------------------------------------

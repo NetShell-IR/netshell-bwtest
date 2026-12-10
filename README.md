@@ -7,7 +7,7 @@ Fast bandwidth and path-health test between two Linux servers over **plain IP**:
 - **About 60 s by default.** `--quick` takes about 40 s and `--deep` about 3 min.
 - **Honest UDP numbers.** The UDP ceiling is refined, and the report says "test host limit" instead of "throttled" when the test machines run out first. Values of 1000 Mbit/s and more are shown as Gbit/s.
 - **Explains the result.** Verdicts cover per-flow shaping, asymmetric paths, MTU black holes, packet loss, throttled UDP, **port-based shaping**, WebSocket shaping and bufferbloat.
-- **Grades and a recommendation.** Gaming, Streaming and VPN-tunnel grades, plus a "best transport for this path" line with the tunnel MTU and the MSS clamp command.
+- **Grades.** Gaming, Streaming and VPN-tunnel grades, plus the tunnel MTU and the MSS clamp command.
 - **Reports saved automatically.** Every run is written to `./bwtest-reports/<timestamp>.txt` and `.json`. `--compare` shows the change since the previous run.
 
 Supported systems: Ubuntu, Debian, AlmaLinux and RHEL. `iperf3` and `jq` are installed automatically (apt/dnf). `wstunnel` is downloaded from its GitHub releases, with a timeout and a visible progress bar. If it is not available, only the WebSocket step is skipped.
@@ -91,9 +91,6 @@ This report is from a real run in the test lab: a 40 ms RTT, 1 Gbit/s path where
 
  Grades       Gaming A   Streaming A   VPN tunnel B
 
- Best         TCP + TLS: VLESS/Trojan (Reality) on 443
-              UDP is throttled on download: clean only up to 54.0 Mbit/s
-              one flow is limited: use multiple connections (no single-stream mux)
  MTU          path 1500 · WireGuard tunnel MTU 1420
  MSS clamp    direct path: 1460 (path MTU - 40)
               inside WireGuard: 1380 (tunnel MTU - 40)
@@ -142,13 +139,7 @@ Grades go from A (great) to F (unusable).
 - **Streaming** is based on download throughput and its stability (how much the per-second rate varies).
 - **VPN tunnel** is based on path MTU, port and per-flow shaping, throttled UDP, the slower direction's throughput, and loss.
 
-**Best transport** picks one of these:
-
-- UDP (WireGuard / Hysteria2), when UDP is clean.
-- WebSocket (VLESS+WS, CDN or wstunnel), when raw TCP is shaped but WebSocket is not.
-- TCP + TLS (VLESS/Trojan Reality), on 443 or on a high port depending on the port test.
-
-It also prints the WireGuard tunnel MTU and two labelled MSS clamp values: one for the direct path (path MTU - 40) and one for traffic inside a WireGuard tunnel (tunnel MTU - 40), with the `iptables` line to use them.
+The report also prints the WireGuard tunnel MTU and two labelled MSS clamp values: one for the direct path (path MTU - 40) and one for traffic inside a WireGuard tunnel (tunnel MTU - 40), with the `iptables` line to use them.
 
 ## Server
 

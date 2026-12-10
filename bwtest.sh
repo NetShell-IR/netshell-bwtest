@@ -2370,11 +2370,6 @@ print_report() {
   gv="$(rget grade.vpn F)"
   rline "Grades" "Gaming $(grade_col "${gg}")${C_BOLD}${gg}${C_RESET}   Streaming $(grade_col "${gs}")${C_BOLD}${gs}${C_RESET}   VPN tunnel $(grade_col "${gv}")${C_BOLD}${gv}${C_RESET}"
   say ""
-  rline "Best" "${C_BOLD}$(rget transport.best)${C_RESET}"
-  rline "" "${C_DIM}$(rget transport.why)${C_RESET}"
-  if [[ -n $(rget transport.extra) ]]; then
-    rline "" "$(rget transport.extra)"
-  fi
   rline "MTU" "path $(rget transport.path_mtu) ${G_DOT} WireGuard tunnel MTU $(rget transport.wg_mtu)"
   rline "MSS clamp" "direct path: ${C_BOLD}$(rget transport.mss_direct)${C_RESET} ${C_DIM}(path MTU - 40)${C_RESET}"
   rline "" "inside WireGuard: ${C_BOLD}$(rget transport.mss_tunnel)${C_RESET} ${C_DIM}(tunnel MTU - 40)${C_RESET}"

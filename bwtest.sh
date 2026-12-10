@@ -2,7 +2,7 @@
 set -euo pipefail
 shopt -s extglob
 
-readonly VERSION="2.0.0"
+readonly VERSION="2.0.1"
 readonly PROG="netshell-bwtest"
 readonly WST_REPO="https://github.com/erebe/wstunnel"
 readonly WST_FALLBACK_VERSION="10.4.4"
@@ -56,6 +56,8 @@ G_WARN="!"
 G_BAD="x"
 G_ARROW=">"
 G_DOT="-"
+G_GE=">="
+G_RANGE="-"
 G_TO="->"
 SPARK=(_ . : - '=' + '*' '#')
 SPIN=("|" "/" "-" "\\")
@@ -107,6 +109,8 @@ init_ui() {
     G_BAD="✗"
     G_ARROW="▸"
     G_DOT="·"
+    G_GE="≥"
+    G_RANGE="–"
     G_TO="→"
     SPARK=(▁ ▂ ▃ ▄ ▅ ▆ ▇ █)
     SPIN=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
@@ -118,11 +122,68 @@ term_cols() {
   local c=""
   if [[ -t 1 ]]; then
     c="$(stty size 2>/dev/null </dev/tty | awk '{ print $2 }' || true)"
+    if ! [[ ${c} =~ ^[0-9]+$ ]] || ((c < 1)); then
+      c="$(stty size 2>/dev/null <&2 | awk '{ print $2 }' || true)"
+    fi
+    if ! [[ ${c} =~ ^[0-9]+$ ]] || ((c < 1)); then
+      c="$(tput cols 2>/dev/null || true)"
+    fi
   fi
-  if [[ ${c} =~ ^[0-9]+$ ]] && ((c > 20)); then
+  if [[ ${c} =~ ^[0-9]+$ ]] && ((c >= 20)); then
     COLS="${c}"
+  elif [[ ${COLUMNS:-} =~ ^[0-9]+$ ]] && ((COLUMNS >= 20)); then
+    COLS="${COLUMNS}"
+  elif ((TTY_OUT)); then
+    COLS=80
   else
-    COLS="${COLUMNS:-100}"
+    COLS=100
+  fi
+}
+
+ui_on() {
+  if ((TTY_OUT && !UI_ON)); then
+    printf '\033[?25l\033[?7l'
+    UI_ON=1
+    trap term_cols WINCH
+  fi
+}
+
+ui_off() {
+  if ((UI_ON)); then
+    printf '\033[?7h\033[?25h'
+    UI_ON=0
+  fi
+}
+
+vis_strip() {
+  VIS_TXT="${1//$'\033'\[+([0-9;?])[a-zA-Z]/}"
+  VIS_LEN="${#VIS_TXT}"
+}
+
+wrap_text() {
+  local text="$1" w="$3" ind="$4" word line="" avail="$2" first=1
+  local -a words
+  read -ra words <<<"${text}"
+  for word in "${words[@]}"; do
+    if [[ -z ${line} ]]; then
+      line="${word}"
+    elif ((${#line} + 1 + ${#word} <= avail)); then
+      line+=" ${word}"
+    else
+      if ((first)); then
+        printf '%s\n' "${line}"
+        first=0
+      else
+        printf '%s%s\n' "${ind}" "${line}"
+      fi
+      line="${word}"
+      avail="${w}"
+    fi
+  done
+  if ((first)); then
+    printf '%s\n' "${line}"
+  else
+    printf '%s%s\n' "${ind}" "${line}"
   fi
 }
 
@@ -544,10 +605,7 @@ C_TOKEN=""
 cleanup() {
   local rc=$?
   trap - EXIT INT TERM HUP
-  if ((UI_ON)); then
-    printf '\033[?25h'
-    UI_ON=0
-  fi
+  ui_off
   local p
   for p in ${BG_PIDS[@]+"${BG_PIDS[@]}"}; do
     if [[ -n ${p} ]]; then
@@ -570,6 +628,7 @@ cleanup() {
 }
 
 on_signal() {
+  ui_off
   if ((TTY_OUT)); then
     printf '\r\033[K\n'
   fi
@@ -825,10 +884,12 @@ run_server() {
 }
 
 server_loop() {
-  local start last_act now idle peers cur spin=0 tests=0 line clients p role msg prev=""
+  local start last_act now idle peers cur spin=0 tests=0 clients p role msg prev="" head stop cand n_cl first_cl
+  local v1 v2 v3 shown
   start="$(date +%s)"
   last_act="${start}"
   local watch=("${!PORT_ROLE[@]}")
+  ui_on
   while :; do
     now="$(date +%s)"
     for p in "${!SRV_PIDS[@]}"; do
@@ -840,35 +901,53 @@ server_loop() {
     tests="$(cat "${WORK}"/iperf-*.log 2>/dev/null | grep -c 'Accepted connection' || true)"
     if [[ -n ${peers} ]]; then
       last_act="${now}"
-      clients="$(awk '{ print $2 }' <<<"${peers}" | sort -u | paste -sd, -)"
+      clients="$(awk '{ print $2 }' <<<"${peers}" | sort -u)"
+      n_cl="$(wc -l <<<"${clients}")"
+      first_cl="$(head -n 1 <<<"${clients}")"
+      if ((n_cl > 1)); then
+        first_cl+=" +$((n_cl - 1))"
+      fi
       cur=""
       while read -r p _; do
         role="${PORT_ROLE[${p}]:-}"
         case "${role}" in
-          main) cur="TCP/UDP test on ${p}" ;;
-          common) cur="port test on ${p}" ;;
-          high) cur="port test on ${p}" ;;
-          ws) cur="WebSocket test on ${p}" ;;
+          main) cur="TCP/UDP :${p}" ;;
+          common | high) cur="port test :${p}" ;;
+          ws) cur="WebSocket :${p}" ;;
         esac
       done <<<"${peers}"
-      msg="${C_GREEN}${G_OK}${C_RESET} client ${clients} ${G_DOT} ${cur}"
+      msg="${C_GREEN}${G_OK}${C_RESET} client ${first_cl} ${G_DOT} ${cur}"
     else
       msg="${C_DIM}waiting for a client${C_RESET}"
     fi
     idle=$((now - last_act))
-    line=" ${C_CYAN}${SPIN[$((spin % ${#SPIN[@]}))]}${C_RESET} up $(fmt_time "$((now - start))") ${G_DOT} tests ${tests} ${G_DOT} ${msg}"
+    head=" ${C_CYAN}${SPIN[$((spin % ${#SPIN[@]}))]}${C_RESET} $(fmt_time "$((now - start))")"
+    stop=""
     if ((TIMEOUT_MIN > 0)); then
-      line+=" ${C_DIM}${G_DOT} auto-stop in $(fmt_time "$((TIMEOUT_MIN * 60 - idle))")${C_RESET}"
+      stop=" ${C_DIM}${G_DOT} stop in $(fmt_time "$((TIMEOUT_MIN * 60 - idle))")${C_RESET}"
     fi
+    v1="${head} ${G_DOT} ${tests} tests ${G_DOT} ${msg}${stop}"
+    v2="${head} ${G_DOT} ${tests} tests ${G_DOT} ${msg}"
+    v3="${head} ${G_DOT} ${msg}"
     if ((TTY_OUT)); then
-      printf '\r\033[K%s' "${line}"
+      term_cols
+      shown="${v3}"
+      for cand in "${v1}" "${v2}" "${v3}"; do
+        vis_strip "${cand}"
+        if ((VIS_LEN <= COLS - 3)); then
+          shown="${cand}"
+          break
+        fi
+      done
+      printf '\r\033[K%s' "$(clip "${shown}")"
     elif [[ ${msg} != "${prev}" ]]; then
-      say "${line}"
+      say "${v1}"
       prev="${msg}"
     fi
     if ((TIMEOUT_MIN > 0 && idle >= TIMEOUT_MIN * 60)); then
+      ui_off
       if ((TTY_OUT)); then
-        printf '\n'
+        printf '\r\033[K'
       fi
       say " ${C_DIM}no test for ${TIMEOUT_MIN} min, stopping${C_RESET}"
       return 0
@@ -890,7 +969,17 @@ SPIN_I=0
 HAS_CT=0
 HAS_DF=0
 RES_MBPS=0
+RES_SEND=""
 RES_RETR=0
+UDP_NOW=0
+U_OK=0
+U_LEN=1200
+U_PAR=1
+U_EX=()
+U_SHORT=0
+U_EFF=0
+U_LOSS=0
+U_RECV=0
 RES_LOSS=0
 RES_JIT=0
 RES_ERR=""
@@ -982,8 +1071,8 @@ spark() {
   printf '%s' "${out}"
 }
 
-fmt_mbps() {
-  awk -v v="$1" 'BEGIN { v += 0; if (v >= 100) printf "%.0f", v; else if (v >= 10) printf "%.1f", v; else printf "%.2f", v }'
+fmt_rate() {
+  awk -v v="$1" 'BEGIN { v += 0; if (v >= 999.5) printf "%.2f Gbit/s", v / 1000; else if (v >= 99.5) printf "%.0f Mbit/s", v; else if (v >= 10) printf "%.1f Mbit/s", v; else printf "%.2f Mbit/s", v }'
 }
 
 progress_txt() {
@@ -1001,10 +1090,11 @@ progress_txt() {
 }
 
 clip() {
-  local s="$1" max=$((COLS - 2)) plain
-  plain="${s//$'\033'\[+([0-9;])m/}"
-  if ((${#plain} > max)); then
-    printf '%s' "${plain:0:max}"
+  local s="$1" max=$((COLS - 2)) ell="~"
+  [[ ${G_DOT} == "·" ]] && ell="…"
+  vis_strip "${s}"
+  if ((VIS_LEN > max)); then
+    printf '%s' "${VIS_TXT:0:max-1}${ell}"
   else
     printf '%s' "${s}"
   fi
@@ -1088,7 +1178,7 @@ ipf() {
           extra_txt="loss $(calc "${IPF_KV[ilost]} * 100 / ${IPF_KV[itotal]}" 1)%"
         fi
         read -ra sv <<<"${samples}"
-        live_draw "${C_CYAN}$(spark "${sv[@]}")${C_RESET} ${C_BOLD}$(printf '%7s' "$(fmt_mbps "${cur}")")${C_RESET} Mbit/s  ${el}/${dur}s  ${extra_txt}"
+        live_draw "${C_CYAN}$(spark "${sv[@]}")${C_RESET} ${C_BOLD}$(printf '%11s' "$(fmt_rate "${cur}")")${C_RESET}  ${el}/${dur}s  ${extra_txt}"
       else
         live_draw "${C_DIM}connecting to ${host}:${port}${C_RESET}"
       fi
@@ -1105,6 +1195,7 @@ ipf() {
     break
   done
   RES_SAMPLES="${IPF_KV[samples]:-}"
+  RES_SEND="${IPF_KV[fsend]:-}"
   RES_MBPS="${IPF_KV[final]:-}"
   if [[ -z ${RES_MBPS} ]]; then
     RES_MBPS=0
@@ -1137,19 +1228,36 @@ ipf() {
   [[ -z ${RES_ERR} ]]
 }
 
+lat_pick_port() {
+  LAT_PORT="${T_HIGH}"
+  if [[ ${T_WS} != 0 ]]; then
+    LAT_PORT="${T_WS}"
+  fi
+}
+
 lat_start() {
   local dur="$1" out="$2"
+  LAT_PID2=0
   if [[ ${LAT_MODE} == icmp ]]; then
     ping -n -i 0.2 -w "${dur}" -W 1 "${T_HOST}" >"${out}" 2>&1 &
+    LAT_PID=$!
+    BG_PIDS+=("${LAT_PID}")
+    lat_pick_port
+    tcp_sampler "${dur}" >"${out}.tcp" 2>&1 &
+    LAT_PID2=$!
+    BG_PIDS+=("${LAT_PID2}")
   else
     tcp_sampler "${dur}" >"${out}" 2>&1 &
+    LAT_PID=$!
+    BG_PIDS+=("${LAT_PID}")
   fi
-  LAT_PID=$!
-  BG_PIDS+=("${LAT_PID}")
 }
 
 lat_wait() {
   wait "${LAT_PID}" 2>/dev/null || true
+  if ((LAT_PID2 > 0)); then
+    wait "${LAT_PID2}" 2>/dev/null || true
+  fi
 }
 
 tcp_sampler() {
@@ -1181,9 +1289,55 @@ lat_parse() {
     }' "$1"
 }
 
+bloat_measure() {
+  local d="$1" lf="$2" n avg mn mx jit loss mode base="" nb
+  mode="${LAT_MODE}"
+  if [[ ${mode} == tcp ]]; then
+    base="$(rget lat.avg 0)"
+  fi
+  read -r n avg mn mx jit loss <<<"$(lat_parse "${lf}")"
+  if [[ ${LAT_MODE} == icmp ]] && { ((n < 5)) || cmp_num "${loss}" ge 60; }; then
+    if [[ -s ${lf}.tcp ]]; then
+      read -r n avg mn mx jit loss <<<"$(lat_parse "${lf}.tcp")"
+      if ((n >= 5)); then
+        step_phase "ICMP is rate limited under load, timing TCP connects instead"
+        tcp_sampler 2 >"${lf}.idle" 2>&1 || true
+        read -r nb base _ <<<"$(lat_parse "${lf}.idle")"
+        if ((nb < 3)); then
+          base=""
+        fi
+        mode="tcp"
+      fi
+    fi
+  fi
+  if ((n < 5)) || [[ ${mode} == tcp && -z ${base} ]] || cmp_num "${loss}" ge 60; then
+    rset "bloat.${d}.na" "no ping replies under load"
+    return 0
+  fi
+  if [[ ${mode} == icmp ]]; then
+    base="$(rget lat.avg 0)"
+  fi
+  rset "bloat.${d}.n" "${n}"
+  rset "bloat.${d}.mode" "${mode}"
+  rset "bloat.${d}.base" "${base}"
+  rset "bloat.${d}.loaded" "${avg}"
+  rset "bloat.${d}.max" "${mx}"
+  rset "bloat.${d}.inc" "$(awk -v a="${avg}" -v b="${base}" 'BEGIN { d = a - b; if (d < 0) d = 0; printf "%.1f", d }')"
+}
+
+bloat_txt() {
+  local d="$1"
+  if has "bloat.${d}.inc"; then
+    printf '+%s ms' "$(rget "bloat.${d}.inc")"
+  else
+    printf 'n/a'
+  fi
+}
+
 LAT_MODE="icmp"
 LAT_PORT=0
 LAT_PID=0
+LAT_PID2=0
 
 profile_setup() {
   case "${PROFILE}" in
@@ -1193,8 +1347,8 @@ profile_setup() {
       UDUR=2
       PDUR=2
       PAR_DEF=4
-      UDP_FRACS="10 60"
-      UDP_CAP=300
+      UDP_REFINE=1
+      UDP_CAP=1000
       ;;
     deep)
       DUR=10
@@ -1202,8 +1356,8 @@ profile_setup() {
       UDUR=4
       PDUR=5
       PAR_DEF=8
-      UDP_FRACS="10 25 50 75 100 120"
-      UDP_CAP=1000
+      UDP_REFINE=6
+      UDP_CAP=4000
       ;;
     *)
       DUR=4
@@ -1211,8 +1365,8 @@ profile_setup() {
       UDUR=2
       PDUR=3
       PAR_DEF=4
-      UDP_FRACS="10 50 90"
-      UDP_CAP=500
+      UDP_REFINE=4
+      UDP_CAP=2000
       ;;
   esac
   PAR="${PARALLEL:-${PAR_DEF}}"
@@ -1238,6 +1392,10 @@ stability() {
   awk -v s="$1" 'BEGIN { n = split(s, a, " "); if (n < 3) { print 0; exit } ; for (i = 2; i <= n; i++) { t += a[i]; c++ } ; m = t / c; if (m <= 0) { print 1; exit } ; for (i = 2; i <= n; i++) v += (a[i] - m) ^ 2; printf "%.3f", sqrt(v / c) / m }'
 }
 
+sample_min() {
+  awk -v s="$1" 'BEGIN { n = split(s, a, " "); if (n < 3) { print 0; exit } ; m = a[2]; for (i = 3; i <= n; i++) if (a[i] < m) m = a[i]; printf "%.1f", m }'
+}
+
 test_latency() {
   step_begin "Latency" 3
   local f="${WORK}/lat0" st
@@ -1255,10 +1413,7 @@ test_latency() {
   read -r n avg mn mx jit loss <<<"$(lat_parse "${f}")"
   if ((n == 0)); then
     LAT_MODE="tcp"
-    LAT_PORT="${T_HIGH}"
-    if [[ ${T_WS} != 0 ]]; then
-      LAT_PORT="${T_WS}"
-    fi
+    lat_pick_port
     lat_start 3 "${f}"
     while kill -0 "${LAT_PID}" 2>/dev/null; do
       live_draw "ICMP blocked, timing TCP connects to port ${LAT_PORT}"
@@ -1310,17 +1465,14 @@ test_tcp() {
     rset "tcp.${d}.multi" "${RES_MBPS}"
     rset "tcp.${d}.multi_retr" "${RES_RETR}"
     rset "tcp.${d}.cv" "$(stability "${RES_SAMPLES}")"
+    rset "tcp.${d}.minsample" "$(sample_min "${RES_SAMPLES}")"
   else
     rset "tcp.${d}.multi_err" "${RES_ERR}"
   fi
   if [[ $(rget lat.ok 0) == 1 ]]; then
     lat_wait
-    local n avg mn mx jit loss
-    read -r n avg mn mx jit loss <<<"$(lat_parse "${lf}")"
-    if ((n > 0)) && has "tcp.${d}.multi"; then
-      rset "bloat.${d}.loaded" "${avg}"
-      rset "bloat.${d}.max" "${mx}"
-      rset "bloat.${d}.inc" "$(awk -v a="${avg}" -v b="$(rget lat.avg 0)" 'BEGIN { d = a - b; if (d < 0) d = 0; printf "%.1f", d }')"
+    if has "tcp.${d}.multi"; then
+      bloat_measure "${d}" "${lf}"
     fi
   fi
   single="$(rget "tcp.${d}.single")"
@@ -1331,12 +1483,14 @@ test_tcp() {
   fi
   rset "tcp.${d}.best" "$(max_of "${single:-0}" "${multi:-0}")"
   local txt
-  txt="1 stream $(fmt_mbps "${single:-0}") ${G_DOT} ${PAR} streams $(fmt_mbps "${multi:-0}") Mbit/s"
+  txt="1 stream $(fmt_rate "${single:-0}") ${G_DOT} ${PAR} streams $(fmt_rate "${multi:-0}")"
   if has "bloat.${d}.inc"; then
     txt+=" ${G_DOT} ping +$(rget "bloat.${d}.inc") ms under load"
     if cmp_num "$(rget "bloat.${d}.inc")" ge 30; then
       st=warn
     fi
+  elif has "bloat.${d}.na"; then
+    txt+=" ${G_DOT} ping n/a under load"
   fi
   if [[ -n ${single} && -n ${multi} ]] && cmp_num "$(ratio "${multi}" "${single}")" ge 2; then
     st=warn
@@ -1344,59 +1498,204 @@ test_tcp() {
   step_end "${st}" "${txt}"
 }
 
-udp_ladder() {
-  local d="$1" tcp rates=() r fr last=0 first_loss="" ra=() prev=0
+udp_pace() {
+  local r="$1"
+  U_LEN=1200
+  U_PAR=1
+  U_EX=()
+  if ((r >= 300)); then
+    U_LEN=1360
+    U_EX=(-w 4M)
+  fi
+  if ((r >= 1500)); then
+    U_PAR=4
+  elif ((r >= 700)); then
+    U_PAR=2
+  fi
+}
+
+udp_try() {
+  local d="$1" r="$2" ra=() tries
   mapfile -t ra < <(rev_arg "${d}")
+  udp_pace "${r}"
+  U_SHORT=0
+  U_EFF="${r}"
+  U_LOSS=100
+  U_RECV=0
+  for tries in 1 2 3; do
+    step_phase "UDP $(dir_word "${d}") $(fmt_rate "${r}")"
+    if ((UDP_NOW)); then
+      U_EX=()
+    fi
+    if ipf "${T_HOST}" "${T_MAIN}" "${UDUR}" udp "${U_PAR}" -u -b "$((r / U_PAR))M" -l "${U_LEN}" ${U_EX[@]+"${U_EX[@]}"} ${ra[@]+"${ra[@]}"}; then
+      if ((U_LEN > 1200)) && cmp_num "${RES_LOSS}" ge 95; then
+        U_LEN=1200
+        continue
+      fi
+      U_LOSS="${RES_LOSS}"
+      U_RECV="${RES_MBPS}"
+      if [[ -n ${RES_SEND} ]] && cmp_num "${RES_SEND}" lt "$(calc "${r} * 0.85" 2)" && cmp_num "${RES_SEND}" gt 0; then
+        U_SHORT=1
+        U_EFF="$(calc "${RES_SEND}" 0)"
+      fi
+      return 0
+    fi
+    if ((${#U_EX[@]} > 0)); then
+      UDP_NOW=1
+      U_EX=()
+    else
+      sleep 0.5
+    fi
+  done
+  return 1
+}
+
+udp_hostcap() {
+  local cached
+  cached="$(rget host.udp_cap)"
+  if [[ -n ${cached} ]]; then
+    printf '%s' "${cached}"
+    return 0
+  fi
+  local port pid cap=0
+  port="$(random_port)"
+  step_phase "measuring this host's UDP capacity"
+  iperf3 -s -p "${port}" -1 >/dev/null 2>&1 &
+  pid=$!
+  BG_PIDS+=("${pid}")
+  if wait_listen "${port}" 15; then
+    if ipf 127.0.0.1 "${port}" 1 udp 1 -u -b 0 -l 1360 -w 4M; then
+      cap="$(calc "${RES_MBPS}" 0)"
+    fi
+  fi
+  kill_tree "${pid}"
+  wait "${pid}" 2>/dev/null || true
+  rset host.udp_cap "${cap}"
+  printf '%s' "${cap}"
+}
+
+udp_ladder() {
+  local d="$1" tcp hi0 lo hi est cand base limit n=0 short=0 lossy=0 hi_loss=0 hi_recv=0 state="full" cap
   tcp="$(rget "tcp.${d}.best" 0)"
   if cmp_num "${tcp}" le 0; then
     tcp=100
   fi
-  for fr in ${UDP_FRACS}; do
-    if ((fr == 10)) && [[ ${#rates[@]} -eq 0 ]]; then
-      r=10
-    else
-      r="$(awk -v t="${tcp}" -v f="${fr}" -v c="${UDP_CAP}" 'BEGIN { r = int(t * f / 100); if (r > c) r = c; if (r < 10) r = 10; print r }')"
-    fi
-    if ((r > prev)); then
-      rates+=("${r}")
-      prev="${r}"
-    fi
-  done
-  for r in "${rates[@]}"; do
-    step_phase "$(dir_word "${d}") ${r} Mbit/s"
-    if ! ipf "${T_HOST}" "${T_MAIN}" "${UDUR}" udp 1 -u -b "${r}M" -l 1200 ${ra[@]+"${ra[@]}"}; then
-      if [[ -z ${first_loss} ]]; then
-        first_loss=100
+  hi0="$(awk -v t="${tcp}" -v c="${UDP_CAP}" 'BEGIN { r = int(t * 0.9); if (r > c) r = c; if (r < 10) r = 10; print r }')"
+  rset "udp.${d}.hint" "${hi0}"
+  if ! udp_try "${d}" 10; then
+    rset "udp.${d}.ceiling" 0
+    rset "udp.${d}.lowloss" 100
+    rset "udp.${d}.top_tested" 10
+    rset "udp.${d}.state" down
+    return 0
+  fi
+  base="${U_LOSS}"
+  rset "udp.${d}.jitter" "${RES_JIT}"
+  rset "udp.${d}.lowloss" "${base}"
+  rset "udp.${d}.top_tested" 10
+  if cmp_num "${base}" gt 10; then
+    rset "udp.${d}.ceiling" 0
+    rset "udp.${d}.fail_rate" 10
+    rset "udp.${d}.fail_loss" "${base}"
+    rset "udp.${d}.fail_recv" "${U_RECV}"
+    rset "udp.${d}.state" lossy
+    return 0
+  fi
+  limit="$(awk -v b="${base}" 'BEGIN { l = b + 1.5; if (l < 2) l = 2; print l }')"
+  lo=10
+  hi=0
+  if ((hi0 > 12)); then
+    rset "udp.${d}.top_tested" "${hi0}"
+    if udp_try "${d}" "${hi0}"; then
+      if ((U_SHORT)); then
+        short=1
       fi
-      break
-    fi
-    local limit=2
-    if [[ -z ${first_loss} ]]; then
-      first_loss="${RES_LOSS}"
-      rset "udp.${d}.jitter" "${RES_JIT}"
-      limit=10
+      if cmp_num "${U_LOSS}" gt "${limit}"; then
+        lossy=1
+        hi="${U_EFF}"
+        hi_loss="${U_LOSS}"
+        hi_recv="${U_RECV}"
+      else
+        lo="${U_EFF}"
+      fi
     else
-      limit="$(awk -v b="${first_loss}" 'BEGIN { l = b + 1.5; if (l < 2) l = 2; print l }')"
+      lossy=1
+      hi="${hi0}"
+      hi_loss=100
+      hi_recv=0
     fi
-    if cmp_num "${RES_LOSS}" gt "${limit}"; then
-      rset "udp.${d}.fail_rate" "${r}"
-      rset "udp.${d}.fail_loss" "${RES_LOSS}"
+  fi
+  while ((lossy && n < UDP_REFINE)); do
+    if cmp_num "${hi}" le "$(calc "${lo} * 1.18" 2)" || cmp_num "${hi_recv}" le "$(calc "${lo} * 1.18" 2)"; then
       break
     fi
-    last="${r}"
+    cand="$(awk -v lo="${lo}" -v hi="${hi}" -v est="${hi_recv}" -v loss="${hi_loss}" -v first="$((n == 0))" 'BEGIN {
+      if (loss >= 30) c = est * 0.93; else if (lo <= 10 && first) c = hi * 0.7; else c = sqrt(lo * hi)
+      if (!(c > lo * 1.06 && c < hi * 0.97)) c = sqrt(lo * hi)
+      printf "%d", c }')"
+    if ! cmp_num "${cand}" gt "$(calc "${lo} * 1.05" 2)" || ! cmp_num "${cand}" lt "$(calc "${hi} * 0.97" 2)"; then
+      break
+    fi
+    n=$((n + 1))
+    if udp_try "${d}" "${cand}"; then
+      if ((U_SHORT)); then
+        short=1
+      fi
+      if cmp_num "${U_LOSS}" gt "${limit}"; then
+        hi="${U_EFF}"
+        hi_loss="${U_LOSS}"
+        hi_recv="${U_RECV}"
+      else
+        lo="${U_EFF}"
+      fi
+    else
+      hi="${cand}"
+      hi_loss=100
+      hi_recv=0
+    fi
   done
-  rset "udp.${d}.ceiling" "${last}"
-  rset "udp.${d}.lowloss" "${first_loss:-100}"
-  rset "udp.${d}.top_tested" "${rates[-1]}"
+  if ((lossy)); then
+    if ((short)); then
+      state="hostlimit"
+    elif cmp_num "${tcp}" ge 50 && cmp_num "$(calc "${lo} * 2" 2)" lt "${tcp}" && cmp_num "${hi_loss}" ge 25; then
+      U_OK=0
+      if udp_try "${d}" "${hi}"; then
+        U_OK=1
+      fi
+      if ((U_OK)) && cmp_num "${U_LOSS}" gt "${limit}"; then
+        hi_loss="${U_LOSS}"
+        hi_recv="${U_RECV}"
+        cap="$(udp_hostcap)"
+        if cmp_num "${cap}" gt 0 && cmp_num "${hi}" gt "$(calc "${cap} * 0.7" 2)"; then
+          state="hostlimit"
+        else
+          state="throttled"
+        fi
+      elif ((U_OK)); then
+        lo="${hi}"
+        lossy=0
+      else
+        state="limit"
+      fi
+    else
+      state="limit"
+    fi
+  fi
+  rset "udp.${d}.ceiling" "${lo}"
+  rset "udp.${d}.upper" "$(awk -v hi="${hi}" -v rc="${hi_recv}" -v l="${hi_loss}" 'BEGIN { u = hi; if (l >= 30 && rc * 1.1 < u) u = rc * 1.1; printf "%d", u }')"
+  if ((lossy)); then
+    rset "udp.${d}.fail_rate" "${hi}"
+    rset "udp.${d}.fail_loss" "${hi_loss}"
+    rset "udp.${d}.fail_recv" "${hi_recv}"
+  fi
+  rset "udp.${d}.state" "${state}"
 }
 
 test_udp() {
-  local n
-  n="$(wc -w <<<"${UDP_FRACS}")"
-  step_begin "UDP ladder" "$(((UDUR + 1) * n * 2))"
+  step_begin "UDP ladder" "$(((UDUR + 1) * 6))"
   udp_ladder up
   udp_ladder down
-  local st=ok cu cd lu ld
+  local st=ok cu cd lu ld d
   cu="$(rget udp.up.ceiling 0)"
   cd="$(rget udp.down.ceiling 0)"
   lu="$(rget udp.up.lowloss 0)"
@@ -1404,25 +1703,61 @@ test_udp() {
   if cmp_num "${lu}" ge 1 || cmp_num "${ld}" ge 1; then
     st=warn
   fi
+  for d in up down; do
+    case "$(rget "udp.${d}.state")" in
+      throttled) st=warn ;;
+      down | lossy) st=bad ;;
+    esac
+  done
   if ((cu == 0 || cd == 0)); then
     st=bad
   fi
-  local tu td
-  tu="$(rget tcp.up.best 0)"
-  td="$(rget tcp.down.best 0)"
-  if udp_throttled up || udp_throttled down; then
-    [[ ${st} == bad ]] || st=warn
+  step_end "${st}" "clean up to: down $(udp_txt down) ${G_DOT} up $(udp_txt up) ${G_DOT} loss at 10M $(calc "${ld}" 1)% / $(calc "${lu}" 1)%"
+}
+
+udp_txt() {
+  local d="$1" c st
+  c="$(fmt_rate "$(rget "udp.${d}.ceiling" 0)")"
+  st="$(rget "udp.${d}.state")"
+  case "${st}" in
+    full) printf '%s%s' "${G_GE}" "${c}" ;;
+    throttled) printf '%s (throttled)' "$(udp_span "${d}" "${c}")" ;;
+    hostlimit) printf '%s (test host limit)' "$(udp_span "${d}" "${c}")" ;;
+    limit) udp_span "${d}" "${c}" ;;
+    down) printf 'no reply' ;;
+    *) printf '%s' "${c}" ;;
+  esac
+}
+
+udp_span() {
+  local d="$1" c="$2" lo up
+  lo="$(rget "udp.${d}.ceiling" 0)"
+  up="$(rget "udp.${d}.upper" 0)"
+  if cmp_num "${up}" gt "$(calc "${lo} * 1.4" 2)"; then
+    local a b
+    a="$(fmt_rate "${lo}")"
+    b="$(fmt_rate "${up}")"
+    if [[ ${a##* } == "${b##* }" ]]; then
+      a="${a% *}"
+    fi
+    printf '%s%s%s' "${a}" "${G_RANGE}" "${b}"
+  else
+    printf '%s' "${c}"
   fi
-  step_end "${st}" "clean up to: down ${cd} ${G_DOT} up ${cu} Mbit/s ${G_DOT} loss at 10M $(calc "${ld}" 1)% / $(calc "${lu}" 1)%"
-  : "${tu}${td}"
+}
+
+udp_note() {
+  local d="$1" st
+  st="$(rget "udp.${d}.state")"
+  case "${st}" in
+    throttled | hostlimit | limit)
+      printf '%s: at %s only %s arrive (%s%% loss)' "${d}" "$(fmt_rate "$(rget "udp.${d}.fail_rate")")" "$(fmt_rate "$(rget "udp.${d}.fail_recv" 0)")" "$(calc "$(rget "udp.${d}.fail_loss" 0)" 0)"
+      ;;
+  esac
 }
 
 udp_throttled() {
-  local d="$1" tcp ceil ref
-  tcp="$(rget "tcp.${d}.best" 0)"
-  ceil="$(rget "udp.${d}.ceiling" 0)"
-  ref="$(min_of "${tcp}" "${UDP_CAP}")"
-  cmp_num "${tcp}" ge 20 && cmp_num "${ceil}" lt "$(calc "${ref} * 0.5" 1)" && has "udp.${d}.fail_rate"
+  [[ $(rget "udp.$1.state") == throttled ]]
 }
 
 mtu_probe() {
@@ -1583,7 +1918,7 @@ test_port() {
   d=down
   a="$(rget "port.${d}.tcp.${T_COMMON}" 0)"
   b="$(rget "port.${d}.tcp.${T_HIGH}" 0)"
-  txt="TCP ${T_COMMON}: $(fmt_mbps "${a}") vs ${T_HIGH}: $(fmt_mbps "${b}") Mbit/s"
+  txt="TCP ${T_COMMON}: $(fmt_rate "${a}") vs ${T_HIGH}: $(fmt_rate "${b}")"
   if has "port.${d}.udp.${T_COMMON}"; then
     txt+=" ${G_DOT} UDP loss $(calc "$(rget "port.${d}.udp.${T_COMMON}")" 1)% vs $(calc "$(rget "port.${d}.udp.${T_HIGH}")" 1)%"
   fi
@@ -1664,7 +1999,7 @@ test_ws() {
     return 0
   fi
   rset ws.ok 1
-  txt="$(fmt_mbps "${w}") vs $(fmt_mbps "${raw}") Mbit/s raw TCP (download) ${G_DOT} tunnel CPU $(rget ws.down.cpu 0)%"
+  txt="$(fmt_rate "${w}") vs $(fmt_rate "${raw}") raw TCP (download) ${G_DOT} tunnel CPU $(rget ws.down.cpu 0)%"
   local rr
   rr="$(ratio "${w}" "${raw}")"
   if cmp_num "${rr}" ge 1.25 || cmp_num "${rr}" le 0.6; then
@@ -1691,7 +2026,7 @@ test_cc() {
       rset "cc.${cc}" 0
     fi
   done
-  step_end ok "upload: bbr $(fmt_mbps "$(rget cc.bbr 0)") vs cubic $(fmt_mbps "$(rget cc.cubic 0)") Mbit/s"
+  step_end ok "upload: bbr $(fmt_rate "$(rget cc.bbr 0)") vs cubic $(fmt_rate "$(rget cc.cubic 0)")"
 }
 
 add_verdict() {
@@ -1721,9 +2056,9 @@ compute_verdicts() {
     r="$(ratio "${hi}" "${lo}")"
     if cmp_num "${r}" ge 2; then
       if cmp_num "${down}" gt "${up}"; then
-        add_verdict WARN "Asymmetric path: download $(fmt_mbps "${down}") vs upload $(fmt_mbps "${up}") Mbit/s (x${r}). The two directions are routed or limited differently."
+        add_verdict WARN "Asymmetric path: download $(fmt_rate "${down}") vs upload $(fmt_rate "${up}") (x${r}). The two directions are routed or limited differently."
       else
-        add_verdict WARN "Asymmetric path: upload $(fmt_mbps "${up}") vs download $(fmt_mbps "${down}") Mbit/s (x${r}). The two directions are routed or limited differently."
+        add_verdict WARN "Asymmetric path: upload $(fmt_rate "${up}") vs download $(fmt_rate "${down}") (x${r}). The two directions are routed or limited differently."
       fi
     fi
   fi
@@ -1733,9 +2068,9 @@ compute_verdicts() {
     m="$(rget "tcp.${d}.multi" 0)"
     if cmp_num "${s}" gt 0 && cmp_num "$(ratio "${m}" "${s}")" ge 2 && cmp_num "$(calc "${m} - ${s}" 1)" ge 5; then
       if cmp_num "$(rget "udp.${d}.lowloss" 0)" ge 0.5; then
-        add_verdict WARN "Each TCP flow is limited by packet loss on ${w} (1 stream $(fmt_mbps "${s}") vs ${PAR} streams $(fmt_mbps "${m}") Mbit/s, UDP loss $(calc "$(rget "udp.${d}.lowloss" 0)" 1)%). Fix the loss first; BBR helps meanwhile."
+        add_verdict WARN "Each TCP flow is limited by packet loss on ${w} (1 stream $(fmt_rate "${s}") vs ${PAR} streams $(fmt_rate "${m}"), UDP loss $(calc "$(rget "udp.${d}.lowloss" 0)" 1)%). Fix the loss first; BBR helps meanwhile."
       else
-        add_verdict WARN "Per-flow shaping on ${w}: one TCP flow gets $(fmt_mbps "${s}") Mbit/s but ${PAR} flows get $(fmt_mbps "${m}") (x$(ratio "${m}" "${s}")). Use several parallel connections or a UDP transport."
+        add_verdict WARN "Per-flow shaping on ${w}: one TCP flow gets $(fmt_rate "${s}") but ${PAR} flows get $(fmt_rate "${m}") (x$(ratio "${m}" "${s}")). Use several parallel connections or a UDP transport."
       fi
     fi
   done
@@ -1746,7 +2081,7 @@ compute_verdicts() {
     if ((mtu > 0 && mtu < 1500)); then
       pay="$(rget "mtu.${d}.payload" 0)"
       mss=$((mtu - 40))
-      add_verdict BAD "MTU black hole on ${w}: packets bigger than ${mtu} B are silently dropped (UDP payload ${pay} B passes, $((pay + 1)) B does not). Set the tunnel MTU to $((mtu - 80)) and clamp TCP MSS to ${mss}."
+      add_verdict BAD "MTU black hole on ${w}: packets bigger than ${mtu} B are silently dropped (UDP payload ${pay} B passes, $((pay + 1)) B does not). Direct path: clamp TCP MSS to ${mss}. Inside a WireGuard tunnel: MTU $((mtu - 80)) and MSS $((mtu - 120))."
     elif ((mtu == 0)); then
       add_verdict WARN "Could not measure the ${w} path MTU (even small UDP packets are lost)."
     fi
@@ -1761,9 +2096,17 @@ compute_verdicts() {
         add_verdict WARN "Packet loss on ${w}: $(calc "${r}" 1)% even at 10 Mbit/s (bad link or policing)."
       fi
     fi
-    if has "udp.${d}.fail_rate" && udp_throttled "${d}"; then
-      add_verdict WARN "UDP is throttled on ${w}: clean only up to $(rget "udp.${d}.ceiling") Mbit/s ($(calc "$(rget "udp.${d}.fail_loss")" 0)% loss at $(rget "udp.${d}.fail_rate")) while TCP reaches $(fmt_mbps "$(rget "tcp.${d}.best")"). Prefer TCP or WebSocket transports."
-    fi
+    case "$(rget "udp.${d}.state")" in
+      throttled)
+        add_verdict WARN "UDP is throttled on ${w}: clean only up to $(udp_span "${d}" "$(fmt_rate "$(rget "udp.${d}.ceiling")")"), but at $(fmt_rate "$(rget "udp.${d}.fail_rate")") only $(fmt_rate "$(rget "udp.${d}.fail_recv" 0)") arrive ($(calc "$(rget "udp.${d}.fail_loss" 0)" 0)% loss, confirmed by a repeat) while TCP reaches $(fmt_rate "$(rget "tcp.${d}.best")"). Prefer TCP or WebSocket transports."
+        ;;
+      hostlimit)
+        add_verdict INFO "UDP ceiling on ${w} is limited by the test hosts (CPU or socket buffers), not proven to be the network: clean up to $(udp_span "${d}" "$(fmt_rate "$(rget "udp.${d}.ceiling")")"). This is not a throttle. Use --deep or a stronger host to test higher."
+        ;;
+      limit)
+        add_verdict INFO "UDP on ${w} is clean up to $(udp_span "${d}" "$(fmt_rate "$(rget "udp.${d}.ceiling")")") and loses packets above that (at $(fmt_rate "$(rget "udp.${d}.fail_rate")") only $(fmt_rate "$(rget "udp.${d}.fail_recv" 0)") arrive); TCP reaches $(fmt_rate "$(rget "tcp.${d}.best")")."
+        ;;
+    esac
   done
   for d in down up; do
     w="$(dir_word "${d}")"
@@ -1772,9 +2115,9 @@ compute_verdicts() {
       a="$(rget "port.${d}.tcp.${T_COMMON}" 0)"
       b="$(rget "port.${d}.tcp.${T_HIGH}" 0)"
       if cmp_num "${a}" gt "${b}"; then
-        add_verdict WARN "Port-based shaping on ${w}: port ${T_COMMON} gets $(fmt_mbps "${a}") Mbit/s but port ${T_HIGH} only $(fmt_mbps "${b}"). Run your tunnel on ${T_COMMON}."
+        add_verdict WARN "Port-based shaping on ${w}: port ${T_COMMON} gets $(fmt_rate "${a}") but port ${T_HIGH} only $(fmt_rate "${b}"). Run your tunnel on ${T_COMMON}."
       else
-        add_verdict WARN "Port-based shaping on ${w}: port ${T_HIGH} gets $(fmt_mbps "${b}") Mbit/s but port ${T_COMMON} only $(fmt_mbps "${a}"). The common port is throttled; use a high port."
+        add_verdict WARN "Port-based shaping on ${w}: port ${T_HIGH} gets $(fmt_rate "${b}") but port ${T_COMMON} only $(fmt_rate "${a}"). The common port is throttled; use a high port."
       fi
     fi
     if [[ $(rget "port.${d}.udp_shaped" 0) == 1 ]]; then
@@ -1788,12 +2131,12 @@ compute_verdicts() {
     rr="$(ratio "${wsd}" "${raw}")"
     cpu="$(rget ws.down.cpu 0)"
     if cmp_num "${rr}" ge 1.25 && cmp_num "$(rget udp.down.lowloss 0)" lt 0.5; then
-      add_verdict WARN "WebSocket is faster than raw TCP ($(fmt_mbps "${wsd}") vs $(fmt_mbps "${raw}") Mbit/s): plain TCP looks shaped, web-like traffic is not. A WS or CDN transport is worth it."
+      add_verdict WARN "WebSocket is faster than raw TCP ($(fmt_rate "${wsd}") vs $(fmt_rate "${raw}")): plain TCP looks shaped, web-like traffic is not. A WS or CDN transport is worth it."
     elif cmp_num "${rr}" le 0.6; then
       if ((cpu >= 85)); then
-        add_verdict WARN "WebSocket is slow ($(fmt_mbps "${wsd}") vs $(fmt_mbps "${raw}") Mbit/s) and the tunnel uses ${cpu}% CPU: it is CPU-bound."
+        add_verdict WARN "WebSocket is slow ($(fmt_rate "${wsd}") vs $(fmt_rate "${raw}")) and the tunnel uses ${cpu}% CPU: it is CPU-bound."
       else
-        add_verdict WARN "WebSocket is slow ($(fmt_mbps "${wsd}") vs $(fmt_mbps "${raw}") Mbit/s) with low CPU (${cpu}%): WS/HTTP traffic on this port looks shaped."
+        add_verdict WARN "WebSocket is slow ($(fmt_rate "${wsd}") vs $(fmt_rate "${raw}")) with low CPU (${cpu}%): WS/HTTP traffic on this port looks shaped."
       fi
     fi
   fi
@@ -1809,7 +2152,7 @@ compute_verdicts() {
     fi
   done
   if has cc.bbr && has cc.cubic && cmp_num "$(rget cc.cubic 0)" gt 0 && cmp_num "$(ratio "$(rget cc.bbr)" "$(rget cc.cubic)")" ge 1.3; then
-    add_verdict INFO "BBR beats CUBIC on upload ($(fmt_mbps "$(rget cc.bbr)") vs $(fmt_mbps "$(rget cc.cubic)") Mbit/s): enable it with sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr"
+    add_verdict INFO "BBR beats CUBIC on upload ($(fmt_rate "$(rget cc.bbr)") vs $(fmt_rate "$(rget cc.cubic)")): enable it with sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr"
   fi
   local i bad=0
   for i in "${!VERDICT_SEV[@]}"; do
@@ -1846,10 +2189,10 @@ compute_grades() {
   rset grade.gaming_score "${g}"
   dl="$(rget tcp.down.best 0)"
   cv="$(rget tcp.down.cv 1)"
-  g="$(awk -v d="${dl}" -v c="${cv}" -v b="$(rget bloat.down.inc 0)" -v l="$(rget udp.down.lowloss 0)" 'BEGIN {
+  g="$(awk -v d="${dl}" -v c="${cv}" -v mn="$(rget tcp.down.minsample 0)" -v b="$(rget bloat.down.inc 0)" -v l="$(rget udp.down.lowloss 0)" 'BEGIN {
     s = 100
     if (d < 3) s -= 70; else if (d < 8) s -= 45; else if (d < 15) s -= 28; else if (d < 25) s -= 15; else if (d < 50) s -= 5
-    if (c >= 0.5) s -= 30; else if (c >= 0.3) s -= 18; else if (c >= 0.15) s -= 8
+    if (mn < 100) { if (c >= 0.5) s -= 30; else if (c >= 0.3) s -= 18; else if (c >= 0.15) s -= 8 }
     if (b >= 100) s -= 10
     if (l >= 3) s -= 10
     if (s < 0) s = 0
@@ -1866,7 +2209,7 @@ compute_grades() {
     if cmp_num "$(rget "tcp.${d}.single" 0)" gt 0 && cmp_num "$(ratio "$(rget "tcp.${d}.multi" 0)" "$(rget "tcp.${d}.single" 0)")" ge 2; then
       pf=1
     fi
-    if has "udp.${d}.fail_rate" && udp_throttled "${d}"; then
+    if udp_throttled "${d}"; then
       udpt=1
     fi
   done
@@ -1886,7 +2229,7 @@ compute_grades() {
 }
 
 compute_transport() {
-  local mtu udp_ok=1 d best="" why="" tip=""
+  local mtu udp_ok=1 d best="" why="" tip="" why_udp="UDP is unreliable or throttled here"
   mtu="$(min_of "$(rget mtu.up 1500)" "$(rget mtu.down 1500)")"
   if ((mtu == 0)); then
     mtu=1500
@@ -1895,11 +2238,13 @@ compute_transport() {
     if ! has "udp.${d}.ceiling" || [[ $(rget "udp.${d}.ceiling" 0) == 0 ]]; then
       udp_ok=0
     fi
-    if has "udp.${d}.fail_rate" && udp_throttled "${d}"; then
+    if udp_throttled "${d}"; then
       udp_ok=0
+      why_udp="UDP is throttled on ${d}load: clean only up to $(fmt_rate "$(rget "udp.${d}.ceiling")")"
     fi
     if cmp_num "$(rget "udp.${d}.lowloss" 0)" ge 1; then
       udp_ok=0
+      why_udp="UDP loses $(calc "$(rget "udp.${d}.lowloss" 0)" 1)% of packets on ${d}load even at 10 Mbit/s"
     fi
     if [[ $(rget "port.${d}.udp_shaped" 0) == 1 ]]; then
       udp_ok=0
@@ -1936,7 +2281,7 @@ compute_transport() {
     why="port ${T_COMMON} is faster than high ports"
   else
     best="TCP + TLS: VLESS/Trojan (Reality) on 443"
-    why="UDP is unreliable or throttled here"
+    why="${why_udp}"
     if ((high_better)); then
       best="TCP + TLS on a high port: VLESS/Trojan (Reality)"
       why="the common port is throttled"
@@ -1952,11 +2297,8 @@ compute_transport() {
   rset transport.extra "${tip}"
   rset transport.path_mtu "${mtu}"
   rset transport.wg_mtu "$((mtu - 80))"
-  if ((mtu < 1500)); then
-    rset transport.mss "iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $((mtu - 40))"
-  else
-    rset transport.mss "iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
-  fi
+  rset transport.mss_direct "$((mtu - 40))"
+  rset transport.mss_tunnel "$((mtu - 120))"
 }
 
 grade_col() {
@@ -1983,29 +2325,43 @@ print_report() {
   else
     rline "Latency" "no reply"
   fi
-  rline "TCP" "down ${C_BOLD}$(fmt_mbps "$(rget tcp.down.best 0)")${C_RESET} ${G_DOT} up ${C_BOLD}$(fmt_mbps "$(rget tcp.up.best 0)")${C_RESET} Mbit/s  ${C_DIM}(1 stream $(fmt_mbps "$(rget tcp.down.single 0)") / $(fmt_mbps "$(rget tcp.up.single 0)"))${C_RESET}"
+  rline "TCP" "down ${C_BOLD}$(fmt_rate "$(rget tcp.down.best 0)")${C_RESET} ${G_DOT} up ${C_BOLD}$(fmt_rate "$(rget tcp.up.best 0)")${C_RESET}  ${C_DIM}(1 stream $(fmt_rate "$(rget tcp.down.single 0)") / $(fmt_rate "$(rget tcp.up.single 0)"))${C_RESET}"
   if has udp.down.ceiling; then
-    rline "UDP clean" "down $(rget udp.down.ceiling) ${G_DOT} up $(rget udp.up.ceiling) Mbit/s  ${C_DIM}(loss < 2%, tested up to $(rget udp.down.top_tested))${C_RESET}"
+    rline "UDP clean" "down $(udp_txt down) ${G_DOT} up $(udp_txt up)  ${C_DIM}(loss < 2%)${C_RESET}"
+    local un
+    for un in down up; do
+      if [[ -n $(udp_note "${un}") ]]; then
+        rline "" "${C_DIM}$(udp_note "${un}")${C_RESET}"
+      fi
+    done
   fi
   if has mtu.down; then
     rline "Path MTU" "down $(mtu_word "$(rget mtu.down)") ${G_DOT} up $(mtu_word "$(rget mtu.up)")"
   fi
   if has port.shaped; then
     local pt
-    pt="TCP ${T_COMMON}: $(fmt_mbps "$(rget "port.down.tcp.${T_COMMON}" 0)") ${G_DOT} ${T_HIGH}: $(fmt_mbps "$(rget "port.down.tcp.${T_HIGH}" 0)") Mbit/s"
+    pt="TCP ${T_COMMON}: $(fmt_rate "$(rget "port.down.tcp.${T_COMMON}" 0)") ${G_DOT} ${T_HIGH}: $(fmt_rate "$(rget "port.down.tcp.${T_HIGH}" 0)")"
     if has "port.down.udp.${T_COMMON}"; then
       pt+=" ${G_DOT} UDP loss $(calc "$(rget "port.down.udp.${T_COMMON}")" 1)% / $(calc "$(rget "port.down.udp.${T_HIGH}")" 1)%"
     fi
     rline "Ports" "${pt}"
   fi
   if [[ $(rget ws.ok 0) == 1 ]]; then
-    rline "WebSocket" "$(fmt_mbps "$(rget ws.down)") vs $(fmt_mbps "$(rget tcp.down.single 0)") Mbit/s raw ${G_DOT} CPU $(rget ws.down.cpu 0)%"
+    rline "WebSocket" "$(fmt_rate "$(rget ws.down)") vs $(fmt_rate "$(rget tcp.down.single 0)") raw ${G_DOT} CPU $(rget ws.down.cpu 0)%"
   fi
-  if has bloat.down.inc || has bloat.up.inc; then
-    rline "Bufferbloat" "down +$(rget bloat.down.inc -) ${G_DOT} up +$(rget bloat.up.inc -) ms under load"
+  if has bloat.down.inc || has bloat.up.inc || has bloat.down.na || has bloat.up.na; then
+    rline "Bufferbloat" "down $(bloat_txt down) ${G_DOT} up $(bloat_txt up) ${C_DIM}under load${C_RESET}"
+    local bd
+    for bd in down up; do
+      if has "bloat.${bd}.inc"; then
+        rline "" "${C_DIM}${bd}: ping $(calc "$(rget "bloat.${bd}.base")" 1) -> $(calc "$(rget "bloat.${bd}.loaded")" 1) ms (${C_RESET}$(rget "bloat.${bd}.n")${C_DIM} replies, $(rget "bloat.${bd}.mode"))${C_RESET}"
+      elif has "bloat.${bd}.na"; then
+        rline "" "${C_DIM}${bd}: $(rget "bloat.${bd}.na")${C_RESET}"
+      fi
+    done
   fi
   if has cc.bbr; then
-    rline "BBR/CUBIC" "$(fmt_mbps "$(rget cc.bbr 0)") / $(fmt_mbps "$(rget cc.cubic 0)") Mbit/s upload"
+    rline "BBR/CUBIC" "$(fmt_rate "$(rget cc.bbr 0)") / $(fmt_rate "$(rget cc.cubic 0)") upload"
   fi
   say ""
   local gg gs gv
@@ -2019,11 +2375,20 @@ print_report() {
   if [[ -n $(rget transport.extra) ]]; then
     rline "" "$(rget transport.extra)"
   fi
-  rline "MTU" "path $(rget transport.path_mtu) ${G_DOT} WireGuard MTU $(rget transport.wg_mtu)"
-  rline "MSS clamp" "$(rget transport.mss)"
+  rline "MTU" "path $(rget transport.path_mtu) ${G_DOT} WireGuard tunnel MTU $(rget transport.wg_mtu)"
+  rline "MSS clamp" "direct path: ${C_BOLD}$(rget transport.mss_direct)${C_RESET} ${C_DIM}(path MTU - 40)${C_RESET}"
+  rline "" "inside WireGuard: ${C_BOLD}$(rget transport.mss_tunnel)${C_RESET} ${C_DIM}(tunnel MTU - 40)${C_RESET}"
+  rline "" "${C_DIM}iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN \\${C_RESET}"
+  rline "" "${C_DIM}  -j TCPMSS --set-mss <value>${C_RESET}"
   say ""
   say " ${C_BOLD}Verdicts${C_RESET}"
-  local i sev g col
+  local i sev g col ww=$((COLS - 6))
+  if ((ww > 90)); then
+    ww=90
+  fi
+  if ((ww < 40)); then
+    ww=40
+  fi
   for i in "${!VERDICT_SEV[@]}"; do
     sev="${VERDICT_SEV[${i}]}"
     case "${sev}" in
@@ -2032,7 +2397,8 @@ print_report() {
       WARN) g="${G_WARN}" col="${C_YELLOW}" ;;
       *) g="${G_BAD}" col="${C_RED}" ;;
     esac
-    printf '  %s%s%s %s\n' "${col}" "${g}" "${C_RESET}" "${VERDICT_MSG[${i}]}" | fold -s -w "$((COLS > 110 ? 108 : COLS - 2))" | sed '2,$s/^/    /'
+    printf '  %s%s%s ' "${col}" "${g}" "${C_RESET}"
+    wrap_text "${VERDICT_MSG[${i}]}" "${ww}" "${ww}" "    "
   done
 }
 
@@ -2141,8 +2507,8 @@ UDUR=2
 PDUR=3
 PAR=4
 PAR_DEF=4
-UDP_FRACS=""
-UDP_CAP=500
+UDP_REFINE=4
+UDP_CAP=2000
 
 run_client() {
   resolve_target "${TARGET}"
@@ -2175,13 +2541,12 @@ run_client() {
     steps+=(cc)
   fi
   STEP_N=${#steps[@]}
-  local n s
-  n="$(wc -w <<<"${UDP_FRACS}")"
+  local s
   TOTAL_EST=3
   for s in "${steps[@]}"; do
     case "${s}" in
       tcp_down | tcp_up) TOTAL_EST=$((TOTAL_EST + (DUR + OMIT + 1) * 2)) ;;
-      udp) TOTAL_EST=$((TOTAL_EST + (UDUR + 1) * n * 2)) ;;
+      udp) TOTAL_EST=$((TOTAL_EST + (UDUR + 1) * 6)) ;;
       mtu) TOTAL_EST=$((TOTAL_EST + 4)) ;;
       port) TOTAL_EST=$((TOTAL_EST + PDUR * 2 + 9)) ;;
       ws) TOTAL_EST=$((TOTAL_EST + DUR + 3)) ;;
@@ -2189,10 +2554,7 @@ run_client() {
     esac
   done
   RUN_T0="$(now_us)"
-  if ((TTY_OUT)); then
-    printf '\033[?25l'
-    UI_ON=1
-  fi
+  ui_on
   for s in "${steps[@]}"; do
     case "${s}" in
       latency) test_latency ;;
@@ -2205,10 +2567,7 @@ run_client() {
       cc) test_cc ;;
     esac
   done
-  if ((UI_ON)); then
-    printf '\033[?25h'
-    UI_ON=0
-  fi
+  ui_off
   rset meta.seconds "$(elapsed_s "${RUN_T0}")"
   rset meta.time "$(date '+%Y-%m-%d %H:%M %z')"
   compute_verdicts

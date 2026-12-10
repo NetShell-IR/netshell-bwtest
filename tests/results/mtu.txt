@@ -1,31 +1,36 @@
- [OK  ] Latency       10.3 ms · jitter 0.2 ms · loss 0.0%
+ [OK  ] Latency       10.4 ms · jitter 0.1 ms · loss 0.0%
  [FAIL] TCP download  failed: stalled (0 Mbit/s)
  [FAIL] TCP upload    failed: stalled (0 Mbit/s)
- [OK  ] UDP ladder    clean up to: down 90 · up 90 Mbit/s · loss at 10M 0.0% / 0.0%
+ [OK  ] UDP ladder    clean up to: down ≥90.0 Mbit/s · up ≥90.0 Mbit/s · loss at 10M 0.0% / 0.0%
  [FAIL] Path MTU      1400 down · 1400 up · bigger packets are dropped
  [WARN] Port shaping  skipped: TCP does not pass on the main port
  [WARN] WebSocket     tunnel test failed: stalled (0 Mbit/s)
 
  Report ─────────────────────────────────────────────────────────
- Server       10.77.0.2 · normal profile · 71 s · 2026-12-10 19:44 +0330
- Latency      10.3 ms · jitter 0.2 ms · loss 0.0%
- TCP          down 0.00 · up 0.00 Mbit/s  (1 stream 0.00 / 0.00)
- UDP clean    down 90 · up 90 Mbit/s  (loss < 2%, tested up to 90)
+ Server       10.77.0.2 · normal profile · 67 s · 2026-12-10 21:03 +0330
+ Latency      10.4 ms · jitter 0.1 ms · loss 0.0%
+ TCP          down 0.00 Mbit/s · up 0.00 Mbit/s  (1 stream 0.00 Mbit/s / 0.00 Mbit/s)
+ UDP clean    down ≥90.0 Mbit/s · up ≥90.0 Mbit/s  (loss < 2%)
  Path MTU     down 1400 · up 1400
 
  Grades       Gaming A   Streaming F   VPN tunnel F
 
  Best         UDP: WireGuard / Hysteria2
               UDP is clean and not throttled on this path
- MTU          path 1400 · WireGuard MTU 1320
- MSS clamp    iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1360
+ MTU          path 1400 · WireGuard tunnel MTU 1320
+ MSS clamp    direct path: 1360 (path MTU - 40)
+              inside WireGuard: 1280 (tunnel MTU - 40)
+              iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN \
+                -j TCPMSS --set-mss <value>
 
  Verdicts
-  ✗ TCP download stalls (stalled (0 Mbit/s)): full-size packets are dropped by the MTU black 
+  ✗ TCP download stalls (stalled (0 Mbit/s)): full-size packets are dropped by the MTU black
     hole below. Clamp MSS and it will flow.
-  ✗ TCP upload stalls (stalled (0 Mbit/s)): full-size packets are dropped by the MTU black hole 
-    below. Clamp MSS and it will flow.
-  ✗ MTU black hole on upload: packets bigger than 1400 B are silently dropped (UDP payload 1372 
-    B passes, 1373 B does not). Set the tunnel MTU to 1320 and clamp TCP MSS to 1360.
-  ✗ MTU black hole on download: packets bigger than 1400 B are silently dropped (UDP payload 
-    1372 B passes, 1373 B does not). Set the tunnel MTU to 1320 and clamp TCP MSS to 1360.
+  ✗ TCP upload stalls (stalled (0 Mbit/s)): full-size packets are dropped by the MTU black
+    hole below. Clamp MSS and it will flow.
+  ✗ MTU black hole on upload: packets bigger than 1400 B are silently dropped (UDP payload
+    1372 B passes, 1373 B does not). Direct path: clamp TCP MSS to 1360. Inside a WireGuard
+    tunnel: MTU 1320 and MSS 1280.
+  ✗ MTU black hole on download: packets bigger than 1400 B are silently dropped (UDP payload
+    1372 B passes, 1373 B does not). Direct path: clamp TCP MSS to 1360. Inside a WireGuard
+    tunnel: MTU 1320 and MSS 1280.

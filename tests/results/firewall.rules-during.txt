@@ -1,7 +1,7 @@
 -P INPUT DROP
 -A INPUT -p tcp -m tcp --dport 8080 -m comment --comment netshell-bwtest -j ACCEPT
--A INPUT -p udp -m udp --dport 33225 -m comment --comment netshell-bwtest -j ACCEPT
--A INPUT -p tcp -m tcp --dport 33225 -m comment --comment netshell-bwtest -j ACCEPT
+-A INPUT -p udp -m udp --dport 32816 -m comment --comment netshell-bwtest -j ACCEPT
+-A INPUT -p tcp -m tcp --dport 32816 -m comment --comment netshell-bwtest -j ACCEPT
 -A INPUT -p udp -m udp --dport 443 -m comment --comment netshell-bwtest -j ACCEPT
 -A INPUT -p tcp -m tcp --dport 443 -m comment --comment netshell-bwtest -j ACCEPT
 -A INPUT -p udp -m udp --dport 5201 -m comment --comment netshell-bwtest -j ACCEPT

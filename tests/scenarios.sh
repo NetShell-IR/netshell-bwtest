@@ -18,9 +18,11 @@ declare -A SCENARIOS=(
   [bloat]="--delay 5 --rate 40 --queue 1500"
   [port]="--delay 10 --rate 200 --port-police 40000:10"
   [firewall]="--delay 2 --rate 500 --queue 512"
+  [udp_throttle]="--delay 20 --rate 1000 --queue 1024 --udp-police 60"
+  [hostcpu]="--delay 1 --rate 1000 --queue 1024"
 )
 
-ORDER=(clean wan mtu loss per_flow bloat port firewall)
+ORDER=(clean wan mtu loss per_flow bloat port firewall udp_throttle hostcpu)
 
 firewall_on() {
   "${LAB}" as s iptables -P INPUT DROP
@@ -30,7 +32,7 @@ firewall_on() {
 }
 
 run_one() {
-  local name="$1" sargs=() cargs=() code="" spid t0 t1
+  local name="$1" sargs=() cargs=() code="" spid t0 t1 p
   mkdir -p "${OUT}"
   echo "=== ${name} (${SCENARIOS[${name}]})"
   read -ra opts <<<"${SCENARIOS[${name}]}"
@@ -45,6 +47,11 @@ run_one() {
   if [[ ${name} == firewall ]]; then
     firewall_on
     "${LAB}" as s iptables -S INPUT >"${OUT}/${name}.fw-before"
+  fi
+  if [[ ${name} == hostcpu ]]; then
+    for _ in 1 2; do
+      "${LAB}" as s taskset -c 0 bash -c ': bwburn; while :; do :; done' >/dev/null 2>&1 &
+    done
   fi
   "${LAB}" as s env HOME=/tmp/bwt-srv bash "${ROOT}/bwtest.sh" server --timeout 10 "${sargs[@]}" >"${OUT}/${name}.server" 2>&1 &
   for _ in $(seq 1 60); do
@@ -61,6 +68,12 @@ run_one() {
   if [[ ${name} == firewall ]]; then
     "${LAB}" as s iptables -S INPUT >"${OUT}/${name}.fw-during"
   fi
+  if [[ ${name} == hostcpu ]]; then
+    for p in $(pgrep -f '^iperf3 -s'); do
+      sudo taskset -cp 0 "${p}" >/dev/null 2>&1 || true
+      sudo renice -n 14 -p "${p}" >/dev/null 2>&1 || true
+    done
+  fi
   t0="$(date +%s)"
   script -q -e -T "${OUT}/${name}.timing" -c "${LAB} as c env HOME=/tmp/bwt-cli COLUMNS=110 TERM=xterm-256color LANG=C.UTF-8 bash ${ROOT}/bwtest.sh client ${code} ${cargs[*]} ${PROFILE_ARGS[*]} --report-dir ${OUT}/reports-${name}" "${OUT}/${name}.typescript" >/dev/null 2>&1 || true
   t1="$(date +%s)"
@@ -73,6 +86,9 @@ run_one() {
     pgrep -f "^bash ${ROOT}/bwtest.sh server" >/dev/null || break
     sleep 0.3
   done
+  if [[ ${name} == hostcpu ]]; then
+    sudo pkill -f 'bwburn' 2>/dev/null || true
+  fi
   {
     echo "server processes left: $(pgrep -fc "^bash ${ROOT}/bwtest.sh server" || true)"
     echo "iperf3 servers left: $(pgrep -fc '^iperf3 -s' || true)"

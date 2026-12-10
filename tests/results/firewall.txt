@@ -1,27 +1,32 @@
  [OK  ] Latency       4.3 ms · jitter 0.1 ms · loss 0.0%
- [OK  ] TCP download  1 stream 478 · 4 streams 477 Mbit/s · ping +6.8 ms under load
- [OK  ] TCP upload    1 stream 469 · 4 streams 478 Mbit/s · ping +6.9 ms under load
- [OK  ] UDP ladder    clean up to: down 430 · up 430 Mbit/s · loss at 10M 0.0% / 0.0%
+ [OK  ] TCP download  1 stream 478 Mbit/s · 4 streams 478 Mbit/s · ping +6.9 ms under load
+ [OK  ] TCP upload    1 stream 478 Mbit/s · 4 streams 478 Mbit/s · ping +6.6 ms under load
+ [OK  ] UDP ladder    clean up to: down ≥430 Mbit/s · up ≥430 Mbit/s · loss at 10M 0.0% / 0.0%
  [OK  ] Path MTU      1500 both ways (no black hole)
- [OK  ] Port shaping  none · TCP 443: 476 vs 33225: 470 Mbit/s · UDP loss 0.0% vs 0.0%
- [OK  ] WebSocket     476 vs 478 Mbit/s raw TCP (download) · tunnel CPU 11%
+ [OK  ] Port shaping  none · TCP 443: 476 Mbit/s vs 32816: 468 Mbit/s · UDP loss 0.0% vs 0.0%
+ [OK  ] WebSocket     476 Mbit/s vs 478 Mbit/s raw TCP (download) · tunnel CPU 10%
 
  Report ─────────────────────────────────────────────────────────
- Server       10.77.0.2 · normal profile · 53 s · 2026-12-10 19:47 +0330
+ Server       10.77.0.2 · normal profile · 48 s · 2026-12-10 21:06 +0330
  Latency      4.3 ms · jitter 0.1 ms · loss 0.0%
- TCP          down 478 · up 478 Mbit/s  (1 stream 478 / 469)
- UDP clean    down 430 · up 430 Mbit/s  (loss < 2%, tested up to 430)
+ TCP          down 478 Mbit/s · up 478 Mbit/s  (1 stream 478 Mbit/s / 478 Mbit/s)
+ UDP clean    down ≥430 Mbit/s · up ≥430 Mbit/s  (loss < 2%)
  Path MTU     down 1500 · up 1500
- Ports        TCP 443: 476 · 33225: 470 Mbit/s · UDP loss 0.0% / 0.0%
- WebSocket    476 vs 478 Mbit/s raw · CPU 11%
- Bufferbloat  down +6.8 · up +6.9 ms under load
+ Ports        TCP 443: 476 Mbit/s · 32816: 468 Mbit/s · UDP loss 0.0% / 0.0%
+ WebSocket    476 Mbit/s vs 478 Mbit/s raw · CPU 10%
+ Bufferbloat  down +6.9 ms · up +6.6 ms under load
+              down: ping 4.3 -> 11.3 ms (25 replies, icmp)
+              up: ping 4.3 -> 11.0 ms (25 replies, icmp)
 
  Grades       Gaming A   Streaming A   VPN tunnel A
 
  Best         UDP: WireGuard / Hysteria2
               UDP is clean and not throttled on this path
- MTU          path 1500 · WireGuard MTU 1420
- MSS clamp    iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+ MTU          path 1500 · WireGuard tunnel MTU 1420
+ MSS clamp    direct path: 1460 (path MTU - 40)
+              inside WireGuard: 1380 (tunnel MTU - 40)
+              iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN \
+                -j TCPMSS --set-mss <value>
 
  Verdicts
   ✓ No problems found: the path looks healthy.

@@ -42,6 +42,9 @@ struct dir {
     double police_bps;
     double police_tokens;
     int64_t police_last;
+    double udp_bps;
+    double udp_tokens;
+    int64_t udp_last;
     int64_t tx_free;
     struct pkt *ring;
     unsigned head;
@@ -147,6 +150,18 @@ static void enqueue(struct dir *d, const uint8_t *buf, int len, int64_t now)
                 }
             }
         }
+        if (d->udp_bps > 0 && proto == 17) {
+            double burst = 64 * 1024;
+            d->udp_tokens += (double)(now - d->udp_last) * d->udp_bps / 8e9;
+            if (d->udp_tokens > burst)
+                d->udp_tokens = burst;
+            d->udp_last = now;
+            if (d->udp_tokens < len) {
+                d->dropped_queue++;
+                return;
+            }
+            d->udp_tokens -= len;
+        }
         if (d->flow_rate > 0 && proto == 6 && len >= 38) {
             uint32_t h = 2166136261u;
             for (int i = 26; i < 38; i++)
@@ -235,6 +250,8 @@ static void parse_opt(struct dir *a, struct dir *b, const char *key, const char 
             d->delay_ns = (int64_t)(atof(val) * 1e6);
         else if (!strcmp(key, "rate"))
             d->rate_bps = atof(val) * 1e6;
+        else if (!strcmp(key, "udp-police"))
+            d->udp_bps = atof(val) * 1e6;
         else if (!strcmp(key, "flow-police"))
             d->flow_rate = atof(val) * 1e6;
         else if (!strcmp(key, "loss"))
@@ -263,7 +280,7 @@ static void parse_opt(struct dir *a, struct dir *b, const char *key, const char 
 int main(int argc, char **argv)
 {
     if (argc < 3) {
-        fprintf(stderr, "usage: impair IF_A IF_B [--[a2b-|b2a-]delay MS|rate MBIT|loss PCT|queue KB|flow-police MBIT|drop-over BYTES|drop-udp-over BYTES|port-police PORT:MBIT]...\n");
+        fprintf(stderr, "usage: impair IF_A IF_B [--[a2b-|b2a-]delay MS|rate MBIT|loss PCT|queue KB|flow-police MBIT|drop-over BYTES|drop-udp-over BYTES|port-police PORT:MBIT|udp-police MBIT]...\n");
         return 2;
     }
     int fa = open_sock(argv[1]);

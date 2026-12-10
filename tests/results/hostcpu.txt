@@ -1,0 +1,42 @@
+ [OK  ] Latency       2.4 ms · jitter 0.1 ms · loss 0.0%
+ [OK  ] TCP download  1 stream 661 Mbit/s · 4 streams 956 Mbit/s · ping +6.8 ms under load
+ [WARN] TCP upload    1 stream 338 Mbit/s · 4 streams 694 Mbit/s · ping +2.5 ms under load
+ [OK  ] UDP ladder    clean up to: down 120 Mbit/s (test host limit) · up 13.0–19.0 Mbit/s · loss at 10M 0.0% / 0.0%
+ [OK  ] Path MTU      1500 both ways (no black hole)
+ [WARN] Port shaping  skipped: port 443 is not a bwtest server (unable to receive control message - port may not be available, the other side may have stopped running, etc.: Connection reset by peer)
+ [WARN] WebSocket     934 Mbit/s vs 661 Mbit/s raw TCP (download) · tunnel CPU 17%
+
+ Report ─────────────────────────────────────────────────────────
+ Server       10.77.0.2 · normal profile · 54 s · 2026-12-10 20:56 +0330
+ Latency      2.4 ms · jitter 0.1 ms · loss 0.0%
+ TCP          down 956 Mbit/s · up 694 Mbit/s  (1 stream 661 Mbit/s / 338 Mbit/s)
+ UDP clean    down 120 Mbit/s (test host limit) · up 13.0–19.0 Mbit/s  (loss < 2%)
+              down: at 285 Mbit/s only 130 Mbit/s arrive (55% loss)
+              up: at 19.0 Mbit/s only 17.8 Mbit/s arrive (4% loss)
+ Path MTU     down 1500 · up 1500
+ WebSocket    934 Mbit/s vs 661 Mbit/s raw · CPU 17%
+ Bufferbloat  down +6.8 ms · up +2.5 ms under load
+              down: ping 2.4 -> 9.2 ms (25 replies, icmp)
+              up: ping 2.4 -> 4.9 ms (25 replies, icmp)
+
+ Grades       Gaming A   Streaming A   VPN tunnel B
+
+ Best         UDP: WireGuard / Hysteria2
+              UDP is clean and not throttled on this path
+              one flow is limited: use multiple connections (no single-stream mux)
+ MTU          path 1500 · WireGuard tunnel MTU 1420
+ MSS clamp    direct path: 1460 (path MTU - 40)
+              inside WireGuard: 1380 (tunnel MTU - 40)
+              iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN \
+                -j TCPMSS --set-mss <value>
+
+ Verdicts
+  ⚠ Per-flow shaping on upload: one TCP flow gets 338 Mbit/s but 4 flows get 694 Mbit/s
+    (x2.05). Use several parallel connections or a UDP transport.
+  · UDP ceiling on download is limited by the test hosts (CPU or socket buffers), not proven
+    to be the network: clean up to 120 Mbit/s. This is not a throttle. Use --deep or a
+    stronger host to test higher.
+  · UDP on upload is clean up to 13.0–19.0 Mbit/s and loses packets above that (at 19.0 Mbit/s
+    only 17.8 Mbit/s arrive); TCP reaches 694 Mbit/s.
+  ⚠ WebSocket is faster than raw TCP (934 Mbit/s vs 661 Mbit/s): plain TCP looks shaped,
+    web-like traffic is not. A WS or CDN transport is worth it.

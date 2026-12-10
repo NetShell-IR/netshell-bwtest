@@ -1,0 +1,29 @@
+ [OK  ] Latency       20.4 ms · jitter 0.2 ms · loss 0.0%
+ [OK  ] TCP download  1 stream 171 · 4 streams 191 Mbit/s · ping +6.6 ms under load
+ [OK  ] TCP upload    1 stream 175 · 4 streams 192 Mbit/s · ping +7.5 ms under load
+ [OK  ] UDP ladder    clean up to: down 171 · up 172 Mbit/s · loss at 10M 0.0% / 0.0%
+ [OK  ] Path MTU      1500 both ways (no black hole)
+ [WARN] Port shaping  shaping found · TCP 443: 186 vs 40000: 9.08 Mbit/s · UDP loss 0.0% vs 90.3%
+ [OK  ] WebSocket     186 vs 171 Mbit/s raw TCP (download) · tunnel CPU 6%
+
+ Report ─────────────────────────────────────────────────────────
+ Server       10.77.0.2 · normal profile · 63 s · 2026-12-10 19:32 +0330
+ Latency      20.4 ms · jitter 0.2 ms · loss 0.0%
+ TCP          down 191 · up 192 Mbit/s  (1 stream 171 / 175)
+ UDP clean    down 171 · up 172 Mbit/s  (loss < 2%, tested up to 171)
+ Path MTU     down 1500 · up 1500
+ Ports        TCP 443: 186 · 40000: 9.08 Mbit/s · UDP loss 0.0% / 90.3%
+ WebSocket    186 vs 171 Mbit/s raw · CPU 6%
+ Bufferbloat  down +6.6 · up +7.5 ms under load
+
+ Grades       Gaming A   Streaming A   VPN tunnel B
+
+ Best         TCP + TLS on port 443: VLESS/Trojan (Reality)
+              port 443 is faster than high ports
+ MTU          path 1500 · WireGuard MTU 1420
+ MSS clamp    iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+
+ Verdicts
+  ⚠ Port-based shaping on download: port 443 gets 186 Mbit/s but port 40000 only 9.08. Run your 
+    tunnel on 443.
+  ⚠ UDP on download is treated differently per port: loss 0.0% on 443 vs 90.3% on 40000.

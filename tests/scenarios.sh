@@ -4,49 +4,93 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "${HERE}")"
 LAB="${HERE}/lab.sh"
-OUT="${OUT:-${ROOT}/tests/results}"
+OUT="${OUT:-${HERE}/results}"
 WST="${WSTUNNEL_BIN:-}"
-CLIENT_OPTS=(--quick)
-SERVER_IP="10.77.0.2"
+read -ra PROFILE_ARGS <<<"${CLIENT_ARGS:-}"
+export PATH="${PATH}:/usr/sbin:/sbin"
 
 declare -A SCENARIOS=(
-  [clean]="--delay 0.5 --rate 2000 --queue 1024"
+  [clean]="--delay 0.5 --rate 1000 --queue 1024"
   [wan]="--delay 30 --a2b-rate 20 --b2a-rate 80 --queue 128"
-  [mtu_udp]="--delay 5 --rate 200 --drop-udp-over 1400"
-  [mtu_all]="--delay 5 --rate 200 --drop-over 1400"
+  [mtu]="--delay 5 --rate 200 --drop-over 1400"
   [loss]="--delay 15 --rate 200 --loss 2"
   [per_flow]="--delay 20 --rate 300 --flow-police 15"
   [bloat]="--delay 5 --rate 40 --queue 1500"
+  [port]="--delay 10 --rate 200 --port-police 40000:10"
+  [firewall]="--delay 2 --rate 500 --queue 512"
 )
 
-ORDER=(clean wan mtu_udp mtu_all loss per_flow bloat)
+ORDER=(clean wan mtu loss per_flow bloat port firewall)
+
+firewall_on() {
+  "${LAB}" as s iptables -P INPUT DROP
+  "${LAB}" as s iptables -A INPUT -i lo -j ACCEPT
+  "${LAB}" as s iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+  "${LAB}" as s iptables -A INPUT -p icmp -j ACCEPT
+}
 
 run_one() {
-  local name="$1"
-  shift
+  local name="$1" sargs=() cargs=() code="" spid t0 t1
   mkdir -p "${OUT}"
-  echo "=== scenario: ${name} (${SCENARIOS[${name}]})"
+  echo "=== ${name} (${SCENARIOS[${name}]})"
   read -ra opts <<<"${SCENARIOS[${name}]}"
   "${LAB}" up "${opts[@]}"
-  local wst_args=()
   if [[ -n ${WST} ]]; then
-    wst_args=(--wstunnel-binary "${WST}")
+    sargs+=(--wstunnel-binary "${WST}")
+    cargs+=(--wstunnel-binary "${WST}")
   fi
-  "${LAB}" as s bash "${ROOT}/bwtest.sh" server --daemon "${wst_args[@]}" >/dev/null
-  "${LAB}" as c bash "${ROOT}/bwtest.sh" client "${SERVER_IP}" "${CLIENT_OPTS[@]}" "${wst_args[@]}" --no-color \
-    --json "${OUT}/${name}.json" "$@" >"${OUT}/${name}.txt" 2>"${OUT}/${name}.log" || true
-  "${LAB}" as s bash "${ROOT}/bwtest.sh" stop >/dev/null 2>&1 || true
-  "${LAB}" stats >"${OUT}/${name}.emulator" 2>&1 || true
+  if [[ ${name} == port ]]; then
+    sargs+=(--high-port 40000)
+  fi
+  if [[ ${name} == firewall ]]; then
+    firewall_on
+    "${LAB}" as s iptables -S INPUT >"${OUT}/${name}.fw-before"
+  fi
+  "${LAB}" as s env HOME=/tmp/bwt-srv bash "${ROOT}/bwtest.sh" server --timeout 10 "${sargs[@]}" >"${OUT}/${name}.server" 2>&1 &
+  for _ in $(seq 1 60); do
+    code="$(grep -o 'nsbw://[A-Za-z0-9_-]*' "${OUT}/${name}.server" | head -n 1 || true)"
+    [[ -n ${code} ]] && break
+    sleep 0.5
+  done
+  [[ -n ${code} ]] || {
+    echo "server did not print a code"
+    cat "${OUT}/${name}.server"
+    "${LAB}" down
+    return 1
+  }
+  if [[ ${name} == firewall ]]; then
+    "${LAB}" as s iptables -S INPUT >"${OUT}/${name}.fw-during"
+  fi
+  t0="$(date +%s)"
+  script -q -e -T "${OUT}/${name}.timing" -c "${LAB} as c env HOME=/tmp/bwt-cli COLUMNS=110 TERM=xterm-256color LANG=C.UTF-8 bash ${ROOT}/bwtest.sh client ${code} ${cargs[*]} ${PROFILE_ARGS[*]} --report-dir ${OUT}/reports-${name}" "${OUT}/${name}.typescript" >/dev/null 2>&1 || true
+  t1="$(date +%s)"
+  echo "client wall time: $((t1 - t0)) s" >"${OUT}/${name}.time"
+  spid="$(pgrep -f "^bash ${ROOT}/bwtest.sh server" | head -n 1 || true)"
+  if [[ -n ${spid} ]]; then
+    sudo kill -TERM "${spid}" 2>/dev/null || true
+  fi
+  for _ in $(seq 1 30); do
+    pgrep -f "^bash ${ROOT}/bwtest.sh server" >/dev/null || break
+    sleep 0.3
+  done
+  {
+    echo "server processes left: $(pgrep -fc "^bash ${ROOT}/bwtest.sh server" || true)"
+    echo "iperf3 servers left: $(pgrep -fc '^iperf3 -s' || true)"
+    echo "wstunnel servers left: $(pgrep -fc '^[^ ]*wstunnel server' || true)"
+  } >"${OUT}/${name}.cleanup"
+  if [[ ${name} == firewall ]]; then
+    "${LAB}" as s iptables -S INPUT >"${OUT}/${name}.fw-after"
+  fi
   "${LAB}" down
-  sed -n '/^netshell-bwtest/,$p' "${OUT}/${name}.txt"
+  cat "$(find "${OUT}/reports-${name}" -name '*.txt' | sort | tail -n 1)"
+  cat "${OUT}/${name}.time" "${OUT}/${name}.cleanup"
 }
 
 main() {
-  local sel=("$@")
+  local sel=("$@") n
   if ((${#sel[@]} == 0)); then
     sel=("${ORDER[@]}")
   fi
-  local n
   for n in "${sel[@]}"; do
     run_one "${n}"
   done

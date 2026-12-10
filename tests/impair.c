@@ -38,6 +38,10 @@ struct dir {
     long qlimit;
     int drop_over;
     int drop_udp_over;
+    int police_port;
+    double police_bps;
+    double police_tokens;
+    int64_t police_last;
     int64_t tx_free;
     struct pkt *ring;
     unsigned head;
@@ -123,6 +127,25 @@ static void enqueue(struct dir *d, const uint8_t *buf, int len, int64_t now)
         if (d->drop_udp_over && proto == 17 && ip_len > d->drop_udp_over) {
             d->dropped_size++;
             return;
+        }
+        if (d->police_port && (proto == 6 || proto == 17)) {
+            int ihl = (buf[14] & 0x0f) * 4;
+            if (len >= 14 + ihl + 4) {
+                int sp = (buf[14 + ihl] << 8) | buf[15 + ihl];
+                int dp = (buf[16 + ihl] << 8) | buf[17 + ihl];
+                if (sp == d->police_port || dp == d->police_port) {
+                    double burst = 32 * 1024;
+                    d->police_tokens += (double)(now - d->police_last) * d->police_bps / 8e9;
+                    if (d->police_tokens > burst)
+                        d->police_tokens = burst;
+                    d->police_last = now;
+                    if (d->police_tokens < len) {
+                        d->dropped_queue++;
+                        return;
+                    }
+                    d->police_tokens -= len;
+                }
+            }
         }
         if (d->flow_rate > 0 && proto == 6 && len >= 38) {
             uint32_t h = 2166136261u;
@@ -222,6 +245,14 @@ static void parse_opt(struct dir *a, struct dir *b, const char *key, const char 
             d->drop_over = atoi(val);
         else if (!strcmp(key, "drop-udp-over"))
             d->drop_udp_over = atoi(val);
+        else if (!strcmp(key, "port-police")) {
+            double mbit = 0;
+            if (sscanf(val, "%d:%lf", &d->police_port, &mbit) != 2) {
+                fprintf(stderr, "port-police wants PORT:MBIT\n");
+                exit(1);
+            }
+            d->police_bps = mbit * 1e6;
+        }
         else {
             fprintf(stderr, "unknown option: %s\n", key);
             exit(1);
@@ -232,7 +263,7 @@ static void parse_opt(struct dir *a, struct dir *b, const char *key, const char 
 int main(int argc, char **argv)
 {
     if (argc < 3) {
-        fprintf(stderr, "usage: impair IF_A IF_B [--[a2b-|b2a-]delay MS|rate MBIT|loss PCT|queue KB|flow-police MBIT|drop-over BYTES|drop-udp-over BYTES]...\n");
+        fprintf(stderr, "usage: impair IF_A IF_B [--[a2b-|b2a-]delay MS|rate MBIT|loss PCT|queue KB|flow-police MBIT|drop-over BYTES|drop-udp-over BYTES|port-police PORT:MBIT]...\n");
         return 2;
     }
     int fa = open_sock(argv[1]);

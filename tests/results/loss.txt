@@ -1,51 +1,33 @@
+ [WARN] Latency       30.4 ms · jitter 0.1 ms · loss 10.0%
+ [WARN] TCP download  1 stream 2.62 · 4 streams 9.70 Mbit/s · ping +0.0 ms under load
+ [WARN] TCP upload    1 stream 3.12 · 4 streams 10.9 Mbit/s · ping +0.0 ms under load
+ [WARN] UDP ladder    clean up to: down 10 · up 10 Mbit/s · loss at 10M 2.3% / 2.2%
+ [OK  ] Path MTU      1500 both ways (no black hole)
+ [OK  ] Port shaping  none · TCP 443: 5.59 vs 23636: 2.45 Mbit/s · UDP loss 1.6% vs 1.9%
+ [WARN] WebSocket     3.41 vs 2.62 Mbit/s raw TCP (download) · tunnel CPU 0%
 
-netshell-bwtest 1.0.0  target 10.77.0.2  2026-12-10 17:12:01 +0330
-------------------------------------------------------------------------
-Latency   min/avg/max 30.242/30.462/30.810 ms   jitter 0.201 ms   loss 6.7%
+ Report ─────────────────────────────────────────────────────────
+ Server       10.77.0.2 · normal profile · 51 s · 2026-12-10 19:31 +0330
+ Latency      30.4 ms · jitter 0.1 ms · loss 10.0%
+ TCP          down 9.70 · up 10.9 Mbit/s  (1 stream 2.62 / 3.12)
+ UDP clean    down 10 · up 10 Mbit/s  (loss < 2%, tested up to 10)
+ Path MTU     down 1500 · up 1500
+ Ports        TCP 443: 5.59 · 23636: 2.45 Mbit/s · UDP loss 1.6% / 1.9%
+ WebSocket    3.41 vs 2.62 Mbit/s raw · CPU 0%
+ Bufferbloat  down +0.0 · up +0.0 ms under load
 
-TCP throughput (Mbit/s)
-  test                     upload   download    retr up  retr down
-  1 stream                   2.86       2.62         19         19
-  4 streams                  9.10      10.49         79         84
-  bbr (1 stream)                -        n/a          -          -
-  cubic (1 stream)              -       3.15          -         18
+ Grades       Gaming D   Streaming C   VPN tunnel D
 
-UDP rate ladder (payload 1200 B)
-  target      up recv      loss    jitter    down recv      loss    jitter
-  10M            9.61     2.45%   0.050ms         9.78     2.17%   0.084ms
-  50M           48.29     1.94%   0.003ms        48.94     2.09%   0.002ms
-  100M          96.58     1.93%   0.003ms        98.00     1.97%   0.002ms
-  max rate with loss < 1%:  up 0 Mbit/s   down 0 Mbit/s
+ Best         TCP + TLS: VLESS/Trojan (Reality) on 443
+              UDP is unreliable or throttled here
+              one flow is limited: use multiple connections (no single-stream mux)
+ MTU          path 1500 · WireGuard MTU 1420
+ MSS clamp    iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 
-UDP packet-size probe (loss at 5 Mbit/s)
-  payload B        upload   download
-  1200              1.92%      1.70%
-  1350              2.59%      1.38%
-  1400              3.02%      2.54%
-  1450              1.04%      2.28%
-  1472              1.41%      1.85%
-  up: all tested sizes clean (largest 1472 B)
-  down: all tested sizes clean (largest 1472 B)
-
-WebSocket vs raw TCP (1 stream, Mbit/s)
-  test                     upload   download
-  raw TCP                    2.86       2.62
-  wstunnel (WS)              2.34       2.10
-  wstunnel client CPU          0%         0%
-
-Bufferbloat (ping latency under load)
-  load            idle ms  loaded ms     max ms   increase
-  upload           30.462     30.329     30.592       -0.1
-  download         30.462     30.297     30.600       -0.2
-
-Verdict
- [INFO] Multi-stream beats single-stream on upload (4 streams 9.10 vs 4.16 Mbit/s) because random packet loss limits each TCP flow; this is loss, not per-flow shaping. Fix the loss first.
- [WARN] High TCP retransmits on upload: 2.57% of packets (retransmits single/multi: 19/79). The path is losing packets: congestion, a policer or a bad link.
- [INFO] Multi-stream beats single-stream on download (4 streams 10.49 vs 3.15 Mbit/s) because random packet loss limits each TCP flow; this is loss, not per-flow shaping. Fix the loss first.
- [WARN] High TCP retransmits on download: 2.33% of packets (retransmits single/multi: 19/84). The path is losing packets: congestion, a policer or a bad link.
- [WARN] Packet loss of 1.92% on upload even at only 5 Mbit/s: the path is lossy (random loss, bad link or aggressive policing).
- [WARN] Packet loss of 1.70% on download even at only 5 Mbit/s: the path is lossy (random loss, bad link or aggressive policing).
- [INFO] Highest UDP rate with loss under 1%: upload 0 Mbit/s, download 0 Mbit/s.
- [INFO] WebSocket overhead is small on download (2.10 vs 3.15 Mbit/s raw TCP).
- [INFO] WebSocket overhead is small on upload (2.34 vs 4.16 Mbit/s raw TCP).
-------------------------------------------------------------------------
+ Verdicts
+  ⚠ Each TCP flow is limited by packet loss on download (1 stream 2.62 vs 4 streams 9.70 Mbit/s, 
+    UDP loss 2.3%). Fix the loss first; BBR helps meanwhile.
+  ⚠ Each TCP flow is limited by packet loss on upload (1 stream 3.12 vs 4 streams 10.9 Mbit/s, 
+    UDP loss 2.2%). Fix the loss first; BBR helps meanwhile.
+  ⚠ Packet loss on download: 2.3% even at 10 Mbit/s (bad link or policing).
+  ⚠ Packet loss on upload: 2.2% even at 10 Mbit/s (bad link or policing).

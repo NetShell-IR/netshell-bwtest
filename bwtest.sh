@@ -1,62 +1,46 @@
 #!/usr/bin/env bash
 set -euo pipefail
+shopt -s extglob
 
-readonly VERSION="1.1.0"
+readonly VERSION="2.0.0"
 readonly PROG="netshell-bwtest"
-readonly RAW_URL="https://raw.githubusercontent.com/NetShell-IR/netshell-bwtest/main/bwtest.sh"
 readonly WST_REPO="https://github.com/erebe/wstunnel"
-readonly WST_FALLBACK_VERSION="11.1.0"
-readonly SELF="${BASH_SOURCE[0]}"
+readonly WST_FALLBACK_VERSION="10.4.4"
+readonly CODE_PREFIX="nsbw://"
 
 MODE=""
 TARGET=""
 PORT=5201
 WS_PORT=8080
-DURATION=""
-UDP_DURATION=""
-PROBE_DURATION=""
-PARALLEL=""
-UDP_RATES=""
-UDP_SIZES=""
-UDP_LEN=1200
-PROBE_RATE=5
-ONLY="tcp,udp,ws,bloat"
-JSON_OUT=""
-QUICK=0
-COLOR_MODE="auto"
-SSH_TARGET=""
-SSH_PORT=""
-SSH_KEY=""
-WST_BIN=""
-REMOTE_WST_BIN=""
-NO_INSTALL=0
-GH_MIRROR=""
-DAEMON=0
+COMMON_PORT=""
+HIGH_PORT=""
+TIMEOUT_MIN=30
+PUBLIC_IP=""
+NO_FIREWALL=0
 NO_WS=0
-BIND_ADDR=""
-CC_LIST="bbr,cubic"
-OMIT=2
+PROFILE="normal"
+PARALLEL=""
+SKIP=""
+REPORT_DIR="./bwtest-reports"
+NO_REPORT=0
+COMPARE=0
+COMPARE_FILE=""
+WST_BIN=""
+GH_MIRROR=""
+NO_INSTALL=0
+COLOR_MODE="auto"
+DECODE_ARG=""
+
+CACHE_DIR="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/netshell-bwtest"
+CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME:-/tmp}/.config}/netshell-bwtest"
+CONFIG_FILE="${CONFIG_DIR}/config"
 
 WORK=""
-CACHE_DIR="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/netshell-bwtest"
-STATE_DIR=""
 BG_PIDS=()
-SSH_ARGS=()
-SSH_STARTED=0
-REMOTE_SCRIPT=""
-KEEP_REMOTE=0
-REMOTE_WS=0
-IPERF_ERR=""
-PROBE_LOSS=0
-IPERF_RETRIES=6
-T_HOST=""
-T_PORT=""
-HAS_CONNECT_TIMEOUT=0
-
-declare -A R=()
-VERDICT_SEV=()
-VERDICT_KEY=()
-VERDICT_MSG=()
+FW_RULES=()
+TTY_OUT=0
+COLS=100
+UI_ON=0
 
 C_RESET=""
 C_BOLD=""
@@ -65,21 +49,33 @@ C_RED=""
 C_GREEN=""
 C_YELLOW=""
 C_CYAN=""
-C_BAR=""
-LOG_COLOR=0
+C_SEL=""
 
-init_colors() {
-  local use=0
+G_OK="+"
+G_WARN="!"
+G_BAD="x"
+G_ARROW=">"
+G_DOT="-"
+G_TO="->"
+SPARK=(_ . : - '=' + '*' '#')
+SPIN=("|" "/" "-" "\\")
+
+declare -A R=()
+VERDICT_SEV=()
+VERDICT_MSG=()
+
+init_ui() {
+  local on=0
   case "${COLOR_MODE}" in
-    always) use=1 ;;
-    never) use=0 ;;
+    always) on=1 ;;
+    never) on=0 ;;
     *)
       if [[ -t 1 && -z ${NO_COLOR:-} && ${TERM:-dumb} != dumb ]]; then
-        use=1
+        on=1
       fi
       ;;
   esac
-  if ((use)); then
+  if ((on)); then
     C_RESET=$'\033[0m'
     C_BOLD=$'\033[1m'
     C_DIM=$'\033[2m'
@@ -87,93 +83,109 @@ init_colors() {
     C_GREEN=$'\033[32m'
     C_YELLOW=$'\033[33m'
     C_CYAN=$'\033[36m'
-    C_BAR=$'\033[30;46m'
+    C_SEL=$'\033[1;36m'
   else
-    C_BAR=$'\033[7m'
+    C_RESET=""
+    C_BOLD=""
+    C_DIM=""
+    C_RED=""
+    C_GREEN=""
+    C_YELLOW=""
+    C_CYAN=""
+    C_SEL=""
   fi
-  if [[ ${COLOR_MODE} != never && -z ${NO_COLOR:-} && -t 2 ]]; then
-    LOG_COLOR=1
+  if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then
+    TTY_OUT=1
+  else
+    TTY_OUT=0
   fi
+  local cm
+  cm="$(locale charmap 2>/dev/null || true)"
+  if [[ ${cm} == UTF-8 || ${LANG:-}${LC_ALL:-} == *UTF-8* || ${LANG:-}${LC_ALL:-} == *utf8* ]]; then
+    G_OK="✓"
+    G_WARN="⚠"
+    G_BAD="✗"
+    G_ARROW="▸"
+    G_DOT="·"
+    G_TO="→"
+    SPARK=(▁ ▂ ▃ ▄ ▅ ▆ ▇ █)
+    SPIN=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
+  fi
+  term_cols
+}
+
+term_cols() {
+  local c=""
+  if [[ -t 1 ]]; then
+    c="$(stty size 2>/dev/null </dev/tty | awk '{ print $2 }' || true)"
+  fi
+  if [[ ${c} =~ ^[0-9]+$ ]] && ((c > 20)); then
+    COLS="${c}"
+  else
+    COLS="${COLUMNS:-100}"
+  fi
+}
+
+say() {
+  printf '%s\n' "$*"
 }
 
 log() {
-  if ((LOG_COLOR)); then
-    printf '\033[36m[*]\033[0m %s\n' "$*" >&2
-  else
-    printf '[*] %s\n' "$*" >&2
-  fi
-}
-
-sub() {
-  if ((LOG_COLOR)); then
-    printf '    \033[2m%s\033[0m\n' "$*" >&2
-  else
-    printf '    %s\n' "$*" >&2
-  fi
+  printf ' %s%s%s %s\n' "${C_CYAN}" "${G_ARROW}" "${C_RESET}" "$*" >&2
 }
 
 warn() {
-  if ((LOG_COLOR)); then
-    printf '\033[33m[!]\033[0m %s\n' "$*" >&2
-  else
-    printf '[!] %s\n' "$*" >&2
-  fi
+  printf ' %s%s%s %s\n' "${C_YELLOW}" "${G_WARN}" "${C_RESET}" "$*" >&2
 }
 
 die() {
-  if ((LOG_COLOR)); then
-    printf '\033[31m[x]\033[0m %s\n' "$*" >&2
-  else
-    printf '[x] %s\n' "$*" >&2
-  fi
+  printf ' %s%s%s %s\n' "${C_RED}" "${G_BAD}" "${C_RESET}" "$*" >&2
   exit 1
 }
 
 usage() {
   cat <<USAGE
-${PROG} ${VERSION} - TCP / UDP / WebSocket bandwidth and path-health tester
+${PROG} ${VERSION} - bandwidth and path-health tester (TCP, UDP, WebSocket)
 
-Usage:
-  bwtest.sh server [options]            start iperf3 (+ wstunnel) on this machine
-  bwtest.sh client HOST [options]       run the full suite against HOST
-  bwtest.sh stop [--port N]             stop a daemonised server started with --daemon
-  bwtest.sh menu                        interactive menu (also: run with no arguments)
-
-Client options:
-  --ssh USER@HOST         start/stop the remote server over SSH automatically
-  --ssh-port N            SSH port
-  --ssh-key FILE          SSH identity file
-  --port N                iperf3 port (default 5201)
-  --ws-port N             wstunnel port (default 8080)
-  --duration SEC          seconds per TCP test (default 10)
-  --parallel N            streams for the multi-stream test (default 8)
-  --quick                 short run: 4s tests, fewer UDP steps
-  --only LIST             comma list of: tcp,udp,ws,bloat (default all)
-  --udp-rates LIST        UDP ladder in Mbit/s (default 10,25,50,100,200)
-  --udp-sizes LIST        UDP payload sizes for the MTU probe
-                          (default 1200,1300,1350,1400,1420,1450,1472)
-  --cc LIST               congestion controls to compare (default bbr,cubic)
-  --json FILE             write a machine-readable report
-  --no-color              disable colors
-  --wstunnel-binary PATH  use a local wstunnel binary (offline use)
-  --remote-wstunnel-binary PATH
-                          wstunnel binary path on the remote host (with --ssh)
-  --gh-mirror URL         prefix for GitHub downloads (mirror/proxy)
-  --no-install            never install packages or download binaries
-  --keep-remote           with --ssh: leave the remote server running afterwards
+  bwtest.sh                         interactive menu
+  bwtest.sh server [options]        run on the foreign server: opens ports, prints a connect code
+  bwtest.sh client CODE|IP [opts]   run the test from the other side
+  bwtest.sh install                 install dependencies (iperf3, jq, wstunnel)
+  bwtest.sh decode CODE             show what a connect code contains
 
 Server options:
-  --port N  --ws-port N  --bind ADDR  --no-ws  --daemon
-  --wstunnel-binary PATH  --gh-mirror URL  --no-install
+  --port N            main iperf3 port (default 5201)
+  --ws-port N         WebSocket port (default 8080)
+  --common-port N     common port for the shaping test (default: 443, else 8443, 2053 ...)
+  --high-port N       high port for the shaping test (default: random)
+  --timeout MIN       stop after MIN minutes without a test (default 30, 0 = never)
+  --ip ADDR           address to put in the connect code (default: auto-detected)
+  --no-firewall       do not touch ufw / firewalld / iptables
+  --no-ws             do not start wstunnel
 
-General:
-  -h, --help     show this help
-  -V, --version  show version
+Client options:
+  --quick | --deep    test profile (default normal, about 60-90 s)
+  --parallel N        streams for the multi-stream test (default 4, deep 8)
+  --skip LIST         skip tests: udp,mtu,port,ws
+  --port N            main port when connecting by IP (default 5201)
+  --ws-port N         WebSocket port when connecting by IP (default 8080)
+  --compare [FILE]    compare with the previous report (or FILE)
+  --report-dir DIR    where reports are saved (default ./bwtest-reports)
+  --no-report         do not save reports
+
+Common:
+  --wstunnel-binary PATH   use this wstunnel binary instead of downloading
+  --gh-mirror URL          prefix for GitHub downloads
+  --no-install             never install or download anything
+  --no-color               plain output
+  -h, --help | -V, --version
+
+Telegram: https://t.me/NetShell_IR
 USAGE
 }
 
 need_val() {
-  [[ $# -ge 2 ]] || die "option $1 needs a value"
+  (($# >= 2)) || die "$1 needs a value"
   printf '%s' "$2"
 }
 
@@ -181,217 +193,8 @@ is_uint() {
   [[ $1 =~ ^[0-9]+$ ]]
 }
 
-is_list() {
-  [[ $1 =~ ^[0-9]+(,[0-9]+)*$ ]]
-}
-
-parse_args() {
-  if (($# == 0)); then
-    if [[ -t 0 && -t 1 ]]; then
-      MODE="menu"
-      return 0
-    fi
-    usage
-    exit 2
-  fi
-  case "$1" in
-    server | client | stop | menu)
-      MODE="$1"
-      shift
-      ;;
-    -h | --help | help)
-      usage
-      exit 0
-      ;;
-    -V | --version | version)
-      echo "${PROG} ${VERSION}"
-      exit 0
-      ;;
-    -*)
-      if [[ -t 0 && -t 1 ]]; then
-        MODE="menu"
-      else
-        die "unknown command: $1 (use server, client, stop or menu)"
-      fi
-      ;;
-    *) die "unknown command: $1 (use server, client, stop or menu)" ;;
-  esac
-  while (($# > 0)); do
-    case "$1" in
-      --*=*)
-        set -- "${1%%=*}" "${1#*=}" "${@:2}"
-        continue
-        ;;
-      -h | --help)
-        usage
-        exit 0
-        ;;
-      -V | --version)
-        echo "${PROG} ${VERSION}"
-        exit 0
-        ;;
-      --port)
-        PORT="$(need_val "$@")"
-        shift 2
-        ;;
-      --ws-port)
-        WS_PORT="$(need_val "$@")"
-        shift 2
-        ;;
-      --duration)
-        DURATION="$(need_val "$@")"
-        shift 2
-        ;;
-      --parallel)
-        PARALLEL="$(need_val "$@")"
-        shift 2
-        ;;
-      --quick)
-        QUICK=1
-        shift
-        ;;
-      --only)
-        ONLY="$(need_val "$@")"
-        shift 2
-        ;;
-      --udp-rates)
-        UDP_RATES="$(need_val "$@")"
-        shift 2
-        ;;
-      --udp-sizes)
-        UDP_SIZES="$(need_val "$@")"
-        shift 2
-        ;;
-      --udp-len)
-        UDP_LEN="$(need_val "$@")"
-        shift 2
-        ;;
-      --cc)
-        CC_LIST="$(need_val "$@")"
-        shift 2
-        ;;
-      --json)
-        JSON_OUT="$(need_val "$@")"
-        shift 2
-        ;;
-      --lang)
-        need_val "$@" >/dev/null
-        shift 2
-        ;;
-      --no-color)
-        COLOR_MODE="never"
-        shift
-        ;;
-      --ssh)
-        SSH_TARGET="$(need_val "$@")"
-        shift 2
-        ;;
-      --ssh-port)
-        SSH_PORT="$(need_val "$@")"
-        shift 2
-        ;;
-      --ssh-key)
-        SSH_KEY="$(need_val "$@")"
-        shift 2
-        ;;
-      --wstunnel-binary)
-        WST_BIN="$(need_val "$@")"
-        shift 2
-        ;;
-      --remote-wstunnel-binary)
-        REMOTE_WST_BIN="$(need_val "$@")"
-        shift 2
-        ;;
-      --gh-mirror)
-        GH_MIRROR="$(need_val "$@")"
-        shift 2
-        ;;
-      --no-install)
-        NO_INSTALL=1
-        shift
-        ;;
-      --keep-remote)
-        KEEP_REMOTE=1
-        shift
-        ;;
-      --no-ws)
-        NO_WS=1
-        shift
-        ;;
-      --bind)
-        BIND_ADDR="$(need_val "$@")"
-        shift 2
-        ;;
-      --daemon)
-        DAEMON=1
-        shift
-        ;;
-      -*) die "unknown option: $1" ;;
-      *)
-        if [[ ${MODE} == client || ${MODE} == menu ]] && [[ -z ${TARGET} ]]; then
-          TARGET="$1"
-          shift
-        else
-          die "unexpected argument: $1"
-        fi
-        ;;
-    esac
-  done
-}
-
-validate_args() {
-  is_uint "${PORT}" || die "--port must be a number"
-  is_uint "${WS_PORT}" || die "--ws-port must be a number"
-  ((PORT >= 1 && PORT <= 65535)) || die "--port out of range"
-  ((WS_PORT >= 1 && WS_PORT <= 65535)) || die "--ws-port out of range"
-  if [[ ${MODE} != client ]]; then
-    return 0
-  fi
-  [[ -n ${TARGET} ]] || die "client mode needs a HOST: bwtest.sh client HOST"
-  if [[ ${QUICK} -eq 1 ]]; then
-    : "${DURATION:=4}"
-    : "${UDP_DURATION:=2}"
-    : "${PROBE_DURATION:=2}"
-    : "${PARALLEL:=4}"
-    : "${UDP_RATES:=10,50,100}"
-    : "${UDP_SIZES:=1200,1350,1400,1450,1472}"
-    OMIT=1
-  else
-    : "${DURATION:=10}"
-    : "${UDP_DURATION:=5}"
-    : "${PROBE_DURATION:=3}"
-    : "${PARALLEL:=8}"
-    : "${UDP_RATES:=10,25,50,100,200}"
-    : "${UDP_SIZES:=1200,1300,1350,1400,1420,1450,1472}"
-  fi
-  is_uint "${DURATION}" || die "--duration must be a number"
-  ((DURATION >= 3)) || die "--duration must be at least 3"
-  is_uint "${PARALLEL}" || die "--parallel must be a number"
-  ((PARALLEL >= 2)) || die "--parallel must be at least 2"
-  is_list "${UDP_RATES}" || die "--udp-rates must look like 10,25,50"
-  is_list "${UDP_SIZES}" || die "--udp-sizes must look like 1200,1400"
-  is_uint "${UDP_LEN}" || die "--udp-len must be a number"
-  local t
-  IFS=, read -ra _only_items <<<"${ONLY}"
-  for t in "${_only_items[@]}"; do
-    case "${t}" in
-      tcp | udp | ws | bloat) ;;
-      *) die "--only accepts tcp,udp,ws,bloat (got '${t}')" ;;
-    esac
-  done
-}
-
-want() {
-  [[ ,${ONLY}, == *,"$1",* ]]
-}
-
-num() {
-  local v="${1:-0}"
-  if [[ ${v} =~ ^-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$ ]]; then
-    printf '%s' "${v}"
-  else
-    printf '0'
-  fi
+is_port() {
+  is_uint "$1" && (($1 >= 1 && $1 <= 65535))
 }
 
 calc() {
@@ -401,12 +204,24 @@ calc() {
 cmp_num() {
   awk -v a="$1" -v b="$3" -v op="$2" 'BEGIN {
     r = 0
-    if (op == "gt") r = (a > b)
-    else if (op == "ge") r = (a >= b)
-    else if (op == "lt") r = (a < b)
-    else if (op == "le") r = (a <= b)
+    if (op == "gt") r = (a + 0 > b + 0)
+    else if (op == "ge") r = (a + 0 >= b + 0)
+    else if (op == "lt") r = (a + 0 < b + 0)
+    else if (op == "le") r = (a + 0 <= b + 0)
     exit !r
   }'
+}
+
+ratio() {
+  awk -v a="$1" -v b="$2" 'BEGIN { if (b + 0 <= 0) print 0; else printf "%.2f", a / b }'
+}
+
+max_of() {
+  awk -v a="$1" -v b="$2" 'BEGIN { print (a + 0 > b + 0) ? a : b }'
+}
+
+min_of() {
+  awk -v a="$1" -v b="$2" 'BEGIN { print (a + 0 < b + 0) ? a : b }'
 }
 
 rset() {
@@ -416,39 +231,34 @@ rset() {
 rget() {
   if [[ -n ${R[$1]+x} ]]; then
     printf '%s' "${R[$1]}"
-  elif (($# > 1)); then
-    printf '%s' "$2"
   else
-    printf '0'
+    printf '%s' "${2:-}"
   fi
 }
 
-signed() {
-  if cmp_num "$1" ge 0; then
-    printf '+%s' "$1"
-  else
-    printf '%s' "$1"
-  fi
+has() {
+  [[ -n ${R[$1]+x} && -n ${R[$1]} ]]
 }
 
-max_of() {
-  awk -v a="$1" -v b="$2" 'BEGIN { print (a + 0 > b + 0) ? a : b }'
+skipped() {
+  [[ ,${SKIP}, == *,"$1",* ]]
 }
 
-single_best() {
-  local d="$1" best=0 k
-  for k in "tcp.${d}.single" "tcp.${d}.recheck" "tcp.${d}.recheck2" "tcp.${d}.cc.cubic"; do
-    if [[ $(rget "${k}.status" none) == ok ]]; then
-      best="$(max_of "${best}" "$(rget "${k}.mbps")")"
-    fi
-  done
-  printf '%s' "${best}"
+fmt_time() {
+  local s="${1%.*}"
+  [[ ${s} =~ ^[0-9]+$ ]] || s=0
+  printf '%d:%02d' "$((s / 60))" "$((s % 60))"
 }
 
-clean_text() {
-  local s="${1//$'\t'/ }"
-  s="${s//$'\n'/ }"
-  printf '%s' "${s:0:160}"
+now_us() {
+  local t="${EPOCHREALTIME/[.,]/}"
+  printf '%s' "${t}"
+}
+
+elapsed_s() {
+  local now
+  now="$(now_us)"
+  printf '%s' "$(((now - $1) / 1000000))"
 }
 
 kill_tree() {
@@ -461,59 +271,11 @@ kill_tree() {
   kill "${pid}" 2>/dev/null || true
 }
 
-proc_comm_ok() {
-  local comm
-  comm="$(ps -p "$1" -o comm= 2>/dev/null || true)"
-  [[ ${comm} == *iperf3* || ${comm} == *wstunnel* ]]
-}
-
-stop_state() {
-  local dir="$1" f pid
-  [[ -d ${dir} ]] || return 0
-  for f in "${dir}"/*.pid; do
-    [[ -f ${f} ]] || continue
-    pid="$(cat "${f}" 2>/dev/null || true)"
-    if [[ -n ${pid} ]] && proc_comm_ok "${pid}"; then
-      kill "${pid}" 2>/dev/null || true
-      sleep 0.2
-      kill -9 "${pid}" 2>/dev/null || true
-    fi
-    rm -f "${f}"
-  done
-}
-
-cleanup() {
-  local rc=$?
-  trap - EXIT INT TERM HUP
-  ui_leave
-  local p
-  for p in ${BG_PIDS[@]+"${BG_PIDS[@]}"}; do
-    if [[ -n ${p} ]]; then
-      kill_tree "${p}"
-      wait "${p}" 2>/dev/null || true
-    fi
-  done
-  if ((SSH_STARTED)) && [[ -n ${REMOTE_SCRIPT} ]] && ((!KEEP_REMOTE)); then
-    ssh_run "bash $(printf '%q' "${REMOTE_SCRIPT}") stop --port ${PORT}; rm -f $(printf '%q' "${REMOTE_SCRIPT}")" >/dev/null 2>&1 || true
-    ssh "${SSH_ARGS[@]}" -O exit "${SSH_TARGET}" >/dev/null 2>&1 || true
-  fi
-  if [[ -n ${WORK} && -d ${WORK} ]]; then
-    rm -rf "${WORK}"
-  fi
-  exit "${rc}"
-}
-
-on_signal() {
-  ui_leave
-  warn "interrupted, cleaning up"
-  exit 130
-}
-
 as_root() {
   if [[ ${EUID} -eq 0 ]]; then
     "$@"
   elif command -v sudo >/dev/null 2>&1; then
-    sudo "$@"
+    sudo -n "$@"
   else
     return 1
   fi
@@ -537,12 +299,9 @@ pkg_for() {
     ping)
       if [[ ${pm} == apt ]]; then echo iputils-ping; else echo iputils; fi
       ;;
-    ssh)
-      if [[ ${pm} == apt ]]; then echo openssh-client; else echo openssh-clients; fi
-      ;;
     awk) echo gawk ;;
     timeout) echo coreutils ;;
-    pgrep | ps) echo procps ;;
+    pgrep) echo procps ;;
     *) echo "${cmd}" ;;
   esac
 }
@@ -558,31 +317,32 @@ check_deps() {
     return 0
   fi
   if ((NO_INSTALL)); then
-    die "missing dependencies: ${missing[*]} (remove --no-install to auto-install)"
+    die "missing: ${missing[*]} (remove --no-install to install them automatically)"
   fi
   pm="$(detect_pm)"
-  [[ ${pm} != none ]] || die "missing dependencies: ${missing[*]} (no apt/dnf/yum found, install them manually)"
+  [[ ${pm} != none ]] || die "missing: ${missing[*]} (no apt/dnf/yum found, install them manually)"
   for c in "${missing[@]}"; do
     pkgs+=("$(pkg_for "${pm}" "${c}")")
   done
-  log "installing missing packages via ${pm}: ${pkgs[*]}"
+  log "installing ${pkgs[*]} with ${pm} ..."
   case "${pm}" in
     apt)
-      as_root apt-get update -qq >/dev/null 2>&1 || true
-      as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${pkgs[@]}" >/dev/null ||
-        die "package install failed (are you root or do you have sudo?)"
+      as_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+      as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${pkgs[@]}" >/dev/null 2>&1 ||
+        die "package install failed (run as root or with sudo)"
       ;;
     *)
       if ! as_root "${pm}" install -y -q "${pkgs[@]}" >/dev/null 2>&1; then
         as_root "${pm}" install -y -q epel-release >/dev/null 2>&1 || true
-        as_root "${pm}" install -y -q "${pkgs[@]}" >/dev/null ||
-          die "package install failed (are you root or do you have sudo?)"
+        as_root "${pm}" install -y -q "${pkgs[@]}" >/dev/null 2>&1 ||
+          die "package install failed (run as root or with sudo)"
       fi
       ;;
   esac
   for c in "${missing[@]}"; do
     command -v "${c}" >/dev/null 2>&1 || die "still missing after install: ${c}"
   done
+  log "installed ${pkgs[*]}"
 }
 
 wst_arch() {
@@ -597,54 +357,65 @@ wst_arch() {
 }
 
 wst_download() {
-  command -v curl >/dev/null 2>&1 || check_deps curl
-  command -v tar >/dev/null 2>&1 || die "tar is required to unpack wstunnel"
-  local arch tag ver url sums tmp
-  arch="$(wst_arch)" || die "unsupported CPU architecture: $(uname -m); use --wstunnel-binary"
+  local arch tag ver url sums tmp want_sum got_sum
+  command -v curl >/dev/null 2>&1 || {
+    warn "curl is missing, cannot download wstunnel"
+    return 1
+  }
+  command -v tar >/dev/null 2>&1 || {
+    warn "tar is missing, cannot unpack wstunnel"
+    return 1
+  }
+  arch="$(wst_arch)" || {
+    warn "no wstunnel build for $(uname -m); use --wstunnel-binary"
+    return 1
+  }
   mkdir -p "${CACHE_DIR}"
   tmp="$(mktemp -d "${CACHE_DIR}/dl.XXXXXX")"
-  log "resolving latest wstunnel release"
-  tag="$(curl -fsSL --connect-timeout 10 --max-time 20 -o /dev/null -w '%{url_effective}' "${GH_MIRROR}${WST_REPO}/releases/latest" 2>/dev/null || true)"
+  log "looking up the latest wstunnel release ..."
+  tag="$(curl -fsSL --connect-timeout 8 --max-time 15 -o /dev/null -w '%{url_effective}' "${GH_MIRROR}${WST_REPO}/releases/latest" 2>/dev/null || true)"
   tag="${tag##*/}"
   if [[ ! ${tag} =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    warn "could not resolve the latest release, using v${WST_FALLBACK_VERSION}"
     tag="v${WST_FALLBACK_VERSION}"
   fi
   ver="${tag#v}"
   url="${GH_MIRROR}${WST_REPO}/releases/download/${tag}/wstunnel_${ver}_linux_${arch}.tar.gz"
-  log "downloading wstunnel ${tag} (${arch}) - stalls abort after 30s"
-  if ! curl -fL --connect-timeout 10 --max-time 900 --speed-limit 2048 --speed-time 30 --retry 2 \
-    --progress-bar -o "${tmp}/wst.tgz" "${url}" 2>&2; then
+  log "downloading wstunnel ${tag} (${arch}), gives up after 20 s without progress"
+  if ! curl -fL --connect-timeout 10 --max-time 300 --speed-limit 1024 --speed-time 20 --retry 1 \
+    --progress-bar -o "${tmp}/wst.tgz" "${url}"; then
     rm -rf "${tmp}"
-    die "wstunnel download failed. Download it manually and pass --wstunnel-binary PATH (or use --gh-mirror)"
+    warn "wstunnel download failed (use --wstunnel-binary PATH or --gh-mirror URL)"
+    return 1
   fi
-  sums="$(curl -fsSL --connect-timeout 10 --max-time 20 "${GH_MIRROR}${WST_REPO}/releases/download/${tag}/checksums.txt" 2>/dev/null || true)"
+  sums="$(curl -fsSL --connect-timeout 8 --max-time 15 "${GH_MIRROR}${WST_REPO}/releases/download/${tag}/checksums.txt" 2>/dev/null || true)"
   if [[ -n ${sums} ]] && command -v sha256sum >/dev/null 2>&1; then
-    local want_sum got_sum
     want_sum="$(awk -v f="wstunnel_${ver}_linux_${arch}.tar.gz" '$2 == f { print $1 }' <<<"${sums}")"
     got_sum="$(sha256sum "${tmp}/wst.tgz" | awk '{ print $1 }')"
     if [[ -n ${want_sum} && ${want_sum} != "${got_sum}" ]]; then
       rm -rf "${tmp}"
-      die "wstunnel checksum mismatch, refusing to use the download"
+      warn "wstunnel checksum mismatch, download discarded"
+      return 1
     fi
-    sub "sha256 verified"
   fi
-  tar -xzf "${tmp}/wst.tgz" -C "${tmp}" wstunnel || {
+  if ! tar -xzf "${tmp}/wst.tgz" -C "${tmp}" wstunnel 2>/dev/null; then
     rm -rf "${tmp}"
-    die "could not unpack the wstunnel archive"
-  }
+    warn "could not unpack the wstunnel archive"
+    return 1
+  fi
   chmod +x "${tmp}/wstunnel"
   mv -f "${tmp}/wstunnel" "${CACHE_DIR}/wstunnel"
   rm -rf "${tmp}"
   WST_BIN="${CACHE_DIR}/wstunnel"
+  log "wstunnel ready"
 }
 
 ensure_wstunnel() {
   if [[ -n ${WST_BIN} ]]; then
-    [[ -f ${WST_BIN} ]] || {
+    if [[ ! -f ${WST_BIN} ]]; then
       warn "wstunnel binary not found: ${WST_BIN}"
+      WST_BIN=""
       return 1
-    }
+    fi
     if [[ ! -x ${WST_BIN} ]]; then
       mkdir -p "${CACHE_DIR}"
       cp -f "${WST_BIN}" "${CACHE_DIR}/wstunnel"
@@ -656,27 +427,32 @@ ensure_wstunnel() {
   elif [[ -x ${CACHE_DIR}/wstunnel ]]; then
     WST_BIN="${CACHE_DIR}/wstunnel"
   elif ((NO_INSTALL)); then
-    warn "wstunnel not found and --no-install is set"
     return 1
   else
-    wst_download
+    wst_download || return 1
   fi
-  if ! "${WST_BIN}" --version >/dev/null 2>&1; then
-    warn "wstunnel binary does not run on this system: ${WST_BIN}"
+  if ! env -u NO_COLOR "${WST_BIN}" --version >/dev/null 2>&1; then
+    warn "wstunnel does not run on this system: ${WST_BIN}"
     WST_BIN=""
     return 1
   fi
   return 0
 }
 
-port_open() {
-  timeout 2 bash -c "exec 3<>/dev/tcp/\$1/\$2" _ "$1" "$2" 2>/dev/null
-}
-
 port_listening() {
   local hex
   hex="$(printf '%04X' "$1")"
-  awk -v h="${hex}" '$4 == "0A" { n = split($2, a, ":"); if (a[n] == h) found = 1 } END { exit !found }' /proc/net/tcp /proc/net/tcp6 2>/dev/null
+  awk -v h="${hex}" '$4 == "0A" { n = split($2, a, ":"); if (a[n] == h) f = 1 } END { exit !f }' /proc/net/tcp /proc/net/tcp6 2>/dev/null
+}
+
+udp_bound() {
+  local hex
+  hex="$(printf '%04X' "$1")"
+  awk -v h="${hex}" 'NR > 1 { n = split($2, a, ":"); if (a[n] == h) f = 1 } END { exit !f }' /proc/net/udp /proc/net/udp6 2>/dev/null
+}
+
+port_free() {
+  ! port_listening "$1" && ! udp_bound "$1"
 }
 
 wait_listen() {
@@ -685,2328 +461,2268 @@ wait_listen() {
     if port_listening "${port}"; then
       return 0
     fi
-    sleep 0.25
+    sleep 0.2
   done
   return 1
 }
 
-wait_port() {
-  local host="$1" port="$2" tries="${3:-20}" i
-  for ((i = 0; i < tries; i++)); do
-    if port_open "${host}" "${port}"; then
+port_open() {
+  timeout "${3:-3}" bash -c "exec 3<>/dev/tcp/${1}/${2}" 2>/dev/null
+}
+
+random_port() {
+  local p tries=0
+  while ((tries < 50)); do
+    p=$((20000 + (RANDOM * 32768 + RANDOM) % 40000))
+    if port_free "${p}"; then
+      echo "${p}"
       return 0
     fi
-    sleep 0.5
+    tries=$((tries + 1))
   done
+  echo 45201
+}
+
+b64url_enc() {
+  printf '%s' "$1" | base64 | tr -d '\n=' | tr '+/' '-_'
+}
+
+b64url_dec() {
+  local s="${1//-/+}"
+  s="${s//_//}"
+  while ((${#s} % 4)); do
+    s+="="
+  done
+  printf '%s' "${s}" | base64 -d 2>/dev/null
+}
+
+make_code() {
+  b64url_enc "2,$1,$2,$3,$4,$5,$6" | sed "s|^|${CODE_PREFIX}|"
+}
+
+parse_code() {
+  local raw="$1" body dec f=()
+  body="${raw#"${CODE_PREFIX}"}"
+  [[ ${body} =~ ^[A-Za-z0-9_-]+$ ]] || return 1
+  dec="$(b64url_dec "${body}")" || return 1
+  IFS=, read -ra f <<<"${dec}"
+  ((${#f[@]} == 7)) || return 1
+  [[ ${f[0]} == 2 ]] || return 1
+  host_ok "${f[1]}" || return 1
+  is_port "${f[2]}" && is_port "${f[3]}" && is_port "${f[4]}" || return 1
+  [[ ${f[5]} == 0 ]] || is_port "${f[5]}" || return 1
+  [[ ${f[6]} =~ ^[a-z0-9]{0,32}$ ]] || return 1
+  C_HOST="${f[1]}"
+  C_MAIN="${f[2]}"
+  C_COMMON="${f[3]}"
+  C_HIGH="${f[4]}"
+  C_WS="${f[5]}"
+  C_TOKEN="${f[6]}"
+}
+
+host_ok() {
+  local h="$1"
+  [[ -n ${h} && ${#h} -le 253 ]] || return 1
+  if [[ ${h} =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    local IFS=. o
+    for o in ${h}; do
+      ((10#${o} <= 255)) || return 1
+    done
+    return 0
+  fi
+  [[ ${h} =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] && return 0
+  [[ ${h} =~ ^[0-9A-Fa-f:]+$ && ${h} == *:* ]]
+}
+
+C_HOST=""
+C_MAIN=""
+C_COMMON=""
+C_HIGH=""
+C_WS=""
+C_TOKEN=""
+
+cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM HUP
+  if ((UI_ON)); then
+    printf '\033[?25h'
+    UI_ON=0
+  fi
+  local p
+  for p in ${BG_PIDS[@]+"${BG_PIDS[@]}"}; do
+    if [[ -n ${p} ]]; then
+      kill_tree "${p}"
+    fi
+  done
+  for p in ${BG_PIDS[@]+"${BG_PIDS[@]}"}; do
+    if [[ -n ${p} ]]; then
+      wait "${p}" 2>/dev/null || true
+    fi
+  done
+  BG_PIDS=()
+  if ((${#FW_RULES[@]} > 0)); then
+    fw_close
+  fi
+  if [[ -n ${WORK} && -d ${WORK} ]]; then
+    rm -rf "${WORK}"
+  fi
+  exit "${rc}"
+}
+
+on_signal() {
+  if ((TTY_OUT)); then
+    printf '\r\033[K\n'
+  fi
+  if [[ ${MODE} == server ]]; then
+    say " ${C_DIM}stopping ...${C_RESET}"
+    exit 0
+  fi
+  warn "interrupted"
+  exit 130
+}
+
+fw_kind() {
+  if command -v ufw >/dev/null 2>&1 && as_root ufw status 2>/dev/null | grep -q 'Status: active'; then
+    echo ufw
+  elif command -v firewall-cmd >/dev/null 2>&1 && as_root firewall-cmd --state >/dev/null 2>&1; then
+    echo firewalld
+  elif command -v iptables >/dev/null 2>&1 && as_root iptables -S INPUT >/dev/null 2>&1; then
+    if as_root iptables -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)|-j (DROP|REJECT)'; then
+      echo iptables
+    else
+      echo none
+    fi
+  else
+    echo none
+  fi
+}
+
+fw_open() {
+  local kind="$1" item port proto spec protos
+  shift
+  for item in "$@"; do
+    port="${item%%/*}"
+    protos="${item#*/}"
+    for proto in ${protos//,/ }; do
+      case "${kind}" in
+        ufw)
+          if as_root ufw status 2>/dev/null | grep -qE "^${port}/${proto}[[:space:]]+ALLOW"; then
+            continue
+          fi
+          if as_root ufw allow "${port}/${proto}" comment "${PROG}" >/dev/null 2>&1; then
+            FW_RULES+=("ufw ${port}/${proto}")
+          fi
+          ;;
+        firewalld)
+          if as_root firewall-cmd --query-port="${port}/${proto}" >/dev/null 2>&1; then
+            continue
+          fi
+          if as_root firewall-cmd --add-port="${port}/${proto}" >/dev/null 2>&1; then
+            FW_RULES+=("firewalld ${port}/${proto}")
+          fi
+          ;;
+        iptables)
+          spec="-p ${proto} --dport ${port} -m comment --comment ${PROG} -j ACCEPT"
+          read -ra args <<<"${spec}"
+          if as_root iptables -I INPUT "${args[@]}" >/dev/null 2>&1; then
+            FW_RULES+=("iptables ${spec}")
+          else
+            spec="-p ${proto} --dport ${port} -j ACCEPT"
+            read -ra args <<<"${spec}"
+            if as_root iptables -I INPUT "${args[@]}" >/dev/null 2>&1; then
+              FW_RULES+=("iptables ${spec}")
+            fi
+          fi
+          ;;
+      esac
+    done
+  done
+}
+
+fw_close() {
+  local r kind rest args=()
+  for r in "${FW_RULES[@]}"; do
+    kind="${r%% *}"
+    rest="${r#* }"
+    case "${kind}" in
+      ufw) as_root ufw delete allow "${rest}" >/dev/null 2>&1 || true ;;
+      firewalld) as_root firewall-cmd --remove-port="${rest}" >/dev/null 2>&1 || true ;;
+      iptables)
+        read -ra args <<<"${rest}"
+        as_root iptables -D INPUT "${args[@]}" >/dev/null 2>&1 || true
+        ;;
+    esac
+  done
+  say " ${C_DIM}firewall: removed ${#FW_RULES[@]} temporary rule(s)${C_RESET}"
+  FW_RULES=()
+}
+
+detect_ip() {
+  local ip="" u
+  if command -v curl >/dev/null 2>&1; then
+    for u in https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com; do
+      ip="$(curl -4 -fsS --connect-timeout 2 --max-time 3 "${u}" 2>/dev/null | tr -d '[:space:]' || true)"
+      if [[ ${ip} =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        printf '%s' "${ip}"
+        return 0
+      fi
+    done
+  fi
+  ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit } }' || true)"
+  if [[ -z ${ip} ]]; then
+    ip="$(hostname -I 2>/dev/null | awk '{ print $1 }' || true)"
+  fi
+  printf '%s' "${ip:-127.0.0.1}"
+}
+
+start_iperf_server() {
+  local port="$1" logf="${WORK}/iperf-$1.log" pid
+  iperf3 -s -p "${port}" --forceflush >"${logf}" 2>&1 &
+  pid=$!
+  BG_PIDS+=("${pid}")
+  if wait_listen "${port}" 15 && kill -0 "${pid}" 2>/dev/null; then
+    SRV_PIDS["${port}"]="${pid}"
+    return 0
+  fi
+  kill "${pid}" 2>/dev/null || true
   return 1
 }
 
-pick_port() {
-  local p=$((15000 + RANDOM % 20000))
-  while port_open 127.0.0.1 "${p}"; do
-    p=$((p + 1))
+declare -A SRV_PIDS=()
+declare -A PORT_ROLE=()
+
+conn_peers() {
+  local ports_hex="" p
+  for p in "$@"; do
+    ports_hex+="$(printf '%04X' "${p}"),"
   done
-  echo "${p}"
+  awk -v ph=",${ports_hex}" '
+    function h2d(x,   i, n) { n = 0; x = toupper(x); for (i = 1; i <= length(x); i++) n = n * 16 + index("0123456789ABCDEF", substr(x, i, 1)) - 1; return n }
+    FNR == 1 { next }
+    $4 == "01" {
+      n = split($2, l, ":"); lp = l[n]
+      if (index(ph, "," lp ",") == 0) next
+      m = split($3, r, ":"); h = r[1]
+      if (length(h) == 32) h = substr(h, 25, 8)
+      ip = h2d(substr(h, 7, 2)) "." h2d(substr(h, 5, 2)) "." h2d(substr(h, 3, 2)) "." h2d(substr(h, 1, 2))
+      if (ip ~ /^127\./ || ip == "0.0.0.0") next
+      print h2d(lp), ip
+    }' /proc/net/tcp /proc/net/tcp6 2>/dev/null | sort -u
 }
 
-start_detached() {
-  local pidfile="$1" logfile="$2"
-  shift 2
-  if command -v setsid >/dev/null 2>&1; then
-    setsid nohup "$@" >"${logfile}" 2>&1 </dev/null &
-  else
-    nohup "$@" >"${logfile}" 2>&1 </dev/null &
+server_panel() {
+  local code="$1" line
+  line="$(printf '%*s' 60 '' | tr ' ' '-')"
+  if [[ ${G_DOT} == "·" ]]; then
+    line="${line//-/─}"
   fi
-  echo $! >"${pidfile}"
+  say ""
+  say " ${C_BOLD}${PROG} ${VERSION}${C_RESET} ${C_DIM}${G_DOT} server ${G_DOT} @NetShell_IR${C_RESET}"
+  say " ${C_DIM}${line}${C_RESET}"
+  say "  ${C_DIM}IP${C_RESET}         ${C_BOLD}${PUBLIC_IP}${C_RESET}"
+  say "  ${C_DIM}Ports${C_RESET}      ${PORT} main ${G_DOT} ${COMMON_PORT} common ${G_DOT} ${HIGH_PORT} high  ${C_DIM}(tcp+udp)${C_RESET}"
+  if [[ ${WS_PORT} != 0 ]]; then
+    say "  ${C_DIM}WebSocket${C_RESET}  ${WS_PORT} ${C_DIM}(tcp, token protected)${C_RESET}"
+  else
+    say "  ${C_DIM}WebSocket${C_RESET}  ${C_YELLOW}off${C_RESET}"
+  fi
+  say "  ${C_DIM}Firewall${C_RESET}   ${FW_NOTE}"
+  if ((TIMEOUT_MIN > 0)); then
+    say "  ${C_DIM}Auto-stop${C_RESET}  after ${TIMEOUT_MIN} min without a test"
+  fi
+  say " ${C_DIM}${line}${C_RESET}"
+  say ""
+  say "  ${C_BOLD}Connect code${C_RESET}"
+  say "  ${C_GREEN}${code}${C_RESET}"
+  say ""
+  say "  ${C_DIM}On the other server run:${C_RESET}"
+  say "  bash bwtest.sh client ${code}"
+  if command -v qrencode >/dev/null 2>&1 && ((TTY_OUT)); then
+    say ""
+    qrencode -t ANSIUTF8 -m 1 "${code}" 2>/dev/null | sed 's/^/  /' || true
+  fi
+  say ""
+  say " ${C_DIM}${line}${C_RESET}"
 }
 
 run_server() {
-  check_deps iperf3
-  STATE_DIR="/tmp/netshell-bwtest-$(id -u)-${PORT}"
-  mkdir -p "${STATE_DIR}"
-  stop_state "${STATE_DIR}"
-  local ws_ok=0 bind="${BIND_ADDR:-0.0.0.0}"
-  if ((!NO_WS)); then
-    if ensure_wstunnel; then
-      ws_ok=1
-    else
-      warn "continuing without WebSocket support"
-    fi
-  fi
-  local iperf_args=(-s -p "${PORT}")
-  if [[ -n ${BIND_ADDR} ]]; then
-    iperf_args+=(-B "${BIND_ADDR}")
-  fi
-  local wst_args=()
-  if ((ws_ok)); then
-    wst_args=(server)
-    if "${WST_BIN}" server --help 2>&1 | grep -q -- '--restrict-to'; then
-      wst_args+=(--restrict-to "127.0.0.1:${PORT}")
-    else
-      warn "this wstunnel has no --restrict-to; the WS port is an open proxy, firewall it"
-    fi
-    wst_args+=("ws://${bind}:${WS_PORT}")
-  fi
-  if ((DAEMON)); then
-    start_detached "${STATE_DIR}/iperf3.pid" "${STATE_DIR}/iperf3.log" iperf3 "${iperf_args[@]}"
-    if ((ws_ok)); then
-      start_detached "${STATE_DIR}/wstunnel.pid" "${STATE_DIR}/wstunnel.log" env -u NO_COLOR "${WST_BIN}" "${wst_args[@]}"
-    fi
-    wait_listen "${PORT}" 40 || die "iperf3 server did not start: $(tail -n 3 "${STATE_DIR}/iperf3.log" 2>/dev/null || true)"
-    if ((ws_ok)); then
-      wait_listen "${WS_PORT}" 40 || {
-        warn "wstunnel server did not start: $(tail -n 3 "${STATE_DIR}/wstunnel.log" 2>/dev/null || true)"
-        ws_ok=0
-      }
-    fi
-    echo "BWTEST_READY ws=${ws_ok}"
-    trap - EXIT
-    return 0
-  fi
-  if ((ws_ok)); then
-    env -u NO_COLOR "${WST_BIN}" "${wst_args[@]}" >"${STATE_DIR}/wstunnel.log" 2>&1 &
-    BG_PIDS+=("$!")
-    echo $! >"${STATE_DIR}/wstunnel.pid"
-  fi
-  iperf3 "${iperf_args[@]}" &
-  local ipid=$!
-  BG_PIDS+=("${ipid}")
-  echo "${ipid}" >"${STATE_DIR}/iperf3.pid"
-  sleep 0.5
-  log "${PROG} server ready"
-  sub "iperf3 : TCP+UDP ${PORT}"
-  if ((ws_ok)); then
-    sub "wstunnel: TCP ${WS_PORT} (forwards only to 127.0.0.1:${PORT})"
+  check_deps iperf3 awk
+  WORK="$(mktemp -d "${TMPDIR:-/tmp}/bwtest.XXXXXX")"
+  trap cleanup EXIT
+  trap on_signal INT TERM HUP
+  port_free "${PORT}" || die "port ${PORT} is busy (another server running?). Use --port N"
+  start_iperf_server "${PORT}" || die "iperf3 could not listen on ${PORT}: $(tail -n 2 "${WORK}/iperf-${PORT}.log" 2>/dev/null)"
+  PORT_ROLE["${PORT}"]="main"
+  local p cands=()
+  if [[ -n ${COMMON_PORT} ]]; then
+    cands=("${COMMON_PORT}")
   else
-    sub "wstunnel: disabled"
+    cands=(443 8443 2053 2083 2087 2096 80 8880)
   fi
-  sub "open these ports in the firewall, then run: bwtest.sh client <this-server-ip>"
-  wait "${ipid}" || true
-}
-
-run_stop() {
-  STATE_DIR="/tmp/netshell-bwtest-$(id -u)-${PORT}"
-  stop_state "${STATE_DIR}"
-  log "server on port ${PORT} stopped"
-}
-
-ssh_init() {
-  SSH_ARGS=(-o ConnectTimeout=10 -o ServerAliveInterval=15 -o ControlMaster=auto -o "ControlPath=${WORK}/cm-%C" -o ControlPersist=300)
-  if [[ -n ${SSH_PORT} ]]; then
-    SSH_ARGS+=(-p "${SSH_PORT}")
-  fi
-  if [[ -n ${SSH_KEY} ]]; then
-    SSH_ARGS+=(-i "${SSH_KEY}")
-  fi
-}
-
-ssh_run() {
-  local sshcmd=(ssh "${SSH_ARGS[@]}" "${SSH_TARGET}" "$*")
-  "${sshcmd[@]}"
-}
-
-start_remote_server() {
-  check_deps ssh
-  ssh_init
-  local src="${SELF}"
-  if [[ ! -f ${src} || ${src} == /dev/fd/* || ${src} == /proc/* ]]; then
-    check_deps curl
-    src="${WORK}/self.sh"
-    log "fetching a copy of the script for the remote side"
-    curl -fsSL --connect-timeout 10 --max-time 30 -o "${src}" "${RAW_URL}" ||
-      die "cannot read the script from a pipe; save bwtest.sh to a file and run it from there"
-  fi
-  REMOTE_SCRIPT="/tmp/netshell-bwtest-r$$.sh"
-  SSH_STARTED=1
-  log "starting remote server on ${SSH_TARGET}"
-  ssh_run "cat > $(printf '%q' "${REMOTE_SCRIPT}")" <"${src}" || die "ssh to ${SSH_TARGET} failed"
-  local rcmd out
-  rcmd="bash $(printf '%q' "${REMOTE_SCRIPT}") server --daemon --port ${PORT} --ws-port ${WS_PORT}"
-  if ((NO_INSTALL)); then
-    rcmd+=" --no-install"
-  fi
-  if [[ -n ${REMOTE_WST_BIN} ]]; then
-    rcmd+=" --wstunnel-binary $(printf '%q' "${REMOTE_WST_BIN}")"
-  fi
-  if [[ -n ${GH_MIRROR} ]]; then
-    rcmd+=" --gh-mirror $(printf '%q' "${GH_MIRROR}")"
-  fi
-  if ! want ws; then
-    rcmd+=" --no-ws"
-  fi
-  out="$(ssh_run "${rcmd}" 2>&1)" || die "remote server failed to start: $(clean_text "${out}")"
-  if [[ ${out} == *"BWTEST_READY ws=1"* ]]; then
-    REMOTE_WS=1
-  fi
-  sub "remote server up (websocket: $([[ ${REMOTE_WS} -eq 1 ]] && echo yes || echo no))"
-}
-
-iperf_run() {
-  local out="$1" dur="$2"
-  shift 2
-  local attempt=0 rc err extra=()
-  if ((HAS_CONNECT_TIMEOUT)); then
-    extra=(--connect-timeout 5000)
-  fi
-  IPERF_ERR=""
-  while ((attempt < IPERF_RETRIES)); do
-    attempt=$((attempt + 1))
-    rc=0
-    timeout -k 3 "$((dur + OMIT + 20))" iperf3 -c "${T_HOST}" -p "${T_PORT}" -J ${extra[@]+"${extra[@]}"} "$@" >"${out}" 2>"${out}.err" || rc=$?
-    err=""
-    if jq -e . "${out}" >/dev/null 2>&1; then
-      err="$(jq -r '.error // empty' "${out}")"
-    elif ((rc == 124 || rc == 137)); then
-      err="timeout"
-    else
-      err="$(head -c 200 "${out}.err" 2>/dev/null | tr '\n' ' ')"
-      [[ -n ${err} ]] || err="no result (exit ${rc})"
-    fi
-    if [[ -z ${err} ]]; then
-      return 0
-    fi
-    case "${err}" in
-      *busy* | *refused* | *"unable to connect"* | *"Connection reset"* | *"closed unexpectedly"*)
-        sleep 2
-        continue
-        ;;
-    esac
-    break
-  done
-  IPERF_ERR="$(clean_text "${err}")"
-  return 1
-}
-
-tcp_extract() {
-  jq -r '[(.end.sum_received.bits_per_second // 0), (.end.sum_sent.retransmits // 0), (.end.sum_sent.bytes // 0), (.end.cpu_utilization_percent.host_total // 0)] | map(tostring) | join(" ")' "$1" 2>/dev/null || echo "0 0 0 0"
-}
-
-udp_extract() {
-  jq -r '(.end.sum_received // .end.sum) as $r | (.end.sum_sent // .end.sum) as $s
-    | [($r.bits_per_second // 0),
-       (if ($s.bytes // 0) <= 0 then 100
-        elif ($r.bytes // 0) < 0.5 * $s.bytes then (100 * (1 - $r.bytes / $s.bytes))
-        else ($r.lost_percent // 0) end),
-       ($r.jitter_ms // 0)] | map(tostring) | join(" ")' "$1" 2>/dev/null || echo "0 100 0"
-}
-
-tcp_test() {
-  local key="$1" dir="$2" par="$3" cc="${4:-}" label="$5"
-  local args=(-t "${DURATION}" -O "${OMIT}" -P "${par}")
-  if [[ ${dir} == down ]]; then
-    args+=(-R)
-  fi
-  if [[ -n ${cc} ]]; then
-    args+=(-C "${cc}")
-  fi
-  log "TCP ${label} ${dir}load"
-  local attempt
-  for attempt in 1 2; do
-    if iperf_run "${WORK}/${key}.json" "${DURATION}" "${args[@]}"; then
-      local bps retr bytes cpu mbps pct
-      read -r bps retr bytes cpu <<<"$(tcp_extract "${WORK}/${key}.json")"
-      bps="$(num "${bps}")"
-      retr="$(num "${retr}")"
-      bytes="$(num "${bytes}")"
-      cpu="$(num "${cpu}")"
-      if cmp_num "${bps}" le 0; then
-        IPERF_ERR="stalled: no data transferred"
-        continue
-      fi
-      mbps="$(calc "${bps} / 1000000" 2)"
-      pct="$(calc "(${bytes} > 0) ? ${retr} / (${bytes} / 1448) * 100 : 0" 2)"
-      rset "${key}.status" ok
-      rset "${key}.mbps" "${mbps}"
-      rset "${key}.retr" "${retr}"
-      rset "${key}.retr_pct" "${pct}"
-      rset "${key}.cpu" "${cpu}"
-      sub "${mbps} Mbit/s, retransmits ${retr} (${pct}%)"
-      return 0
-    fi
-    if [[ ${IPERF_ERR} != "stalled"* && ${IPERF_ERR} != timeout ]]; then
+  local got=""
+  for p in "${cands[@]}"; do
+    [[ ${p} != "${PORT}" ]] || continue
+    if port_free "${p}" && start_iperf_server "${p}"; then
+      got="${p}"
       break
     fi
   done
-  rset "${key}.status" error
-  rset "${key}.mbps" 0
-  rset "${key}.retr" 0
-  rset "${key}.retr_pct" 0
-  rset "${key}.error" "${IPERF_ERR}"
-  sub "failed: ${IPERF_ERR}"
-  return 0
+  [[ -n ${got} ]] || die "could not open any common port (${cands[*]}); try --common-port N"
+  COMMON_PORT="${got}"
+  PORT_ROLE["${COMMON_PORT}"]="common"
+  if [[ -z ${HIGH_PORT} ]]; then
+    HIGH_PORT="$(random_port)"
+  fi
+  port_free "${HIGH_PORT}" || HIGH_PORT="$(random_port)"
+  start_iperf_server "${HIGH_PORT}" || die "iperf3 could not listen on ${HIGH_PORT}"
+  PORT_ROLE["${HIGH_PORT}"]="high"
+  local token
+  token="$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom 2>/dev/null | head -c 12 || true)"
+  [[ -n ${token} ]] || token="t$$${RANDOM}"
+  if ((NO_WS)); then
+    WS_PORT=0
+  else
+    if ! port_free "${WS_PORT}"; then
+      WS_PORT="$(random_port)"
+    fi
+    if ensure_wstunnel; then
+      env -u NO_COLOR "${WST_BIN}" server --restrict-to "127.0.0.1:${PORT}" \
+        --restrict-http-upgrade-path-prefix "${token}" "ws://0.0.0.0:${WS_PORT}" >"${WORK}/wstunnel.log" 2>&1 &
+      BG_PIDS+=("$!")
+      if wait_listen "${WS_PORT}" 25; then
+        PORT_ROLE["${WS_PORT}"]="ws"
+      else
+        warn "wstunnel did not start: $(tail -n 2 "${WORK}/wstunnel.log" 2>/dev/null)"
+        WS_PORT=0
+      fi
+    else
+      warn "WebSocket test disabled (no wstunnel)"
+      WS_PORT=0
+    fi
+  fi
+  FW_NOTE="no active firewall found"
+  if ((NO_FIREWALL)); then
+    FW_NOTE="untouched (--no-firewall)"
+  else
+    local kind
+    kind="$(fw_kind)"
+    if [[ ${kind} != none ]]; then
+      local open=("${PORT}/tcp,udp" "${COMMON_PORT}/tcp,udp" "${HIGH_PORT}/tcp,udp")
+      if [[ ${WS_PORT} != 0 ]]; then
+        open+=("${WS_PORT}/tcp")
+      fi
+      fw_open "${kind}" "${open[@]}"
+      FW_NOTE="${kind}: opened ${#FW_RULES[@]} temporary rule(s), removed on exit"
+    fi
+  fi
+  if [[ -z ${PUBLIC_IP} ]]; then
+    PUBLIC_IP="$(detect_ip)"
+  fi
+  local code
+  code="$(make_code "${PUBLIC_IP}" "${PORT}" "${COMMON_PORT}" "${HIGH_PORT}" "${WS_PORT}" "${token}")"
+  server_panel "${code}"
+  server_loop
 }
 
-run_tcp() {
-  local d
-  for d in up down; do
-    tcp_test "tcp.${d}.single" "${d}" 1 "" "single stream"
-    tcp_test "tcp.${d}.multi" "${d}" "${PARALLEL}" "" "${PARALLEL} streams"
-    if [[ $(rget "tcp.${d}.single.status" none) == ok && $(rget "tcp.${d}.multi.status" none) == ok ]] &&
-      cmp_num "$(rget "tcp.${d}.multi.mbps")" ge 2 &&
-      cmp_num "$(rget "tcp.${d}.multi.mbps")" gt "$(calc "$(rget "tcp.${d}.single.mbps") * 1.6" 2)"; then
-      tcp_test "tcp.${d}.recheck" "${d}" 1 "" "single stream (confirming)"
-    fi
-  done
-  local cc dirs
-  IFS=, read -ra _ccs <<<"${CC_LIST}"
-  dirs=(up down)
-  if ((QUICK)); then
-    dirs=(down)
-  fi
-  for d in "${dirs[@]}"; do
-    for cc in "${_ccs[@]}"; do
-      if [[ ${d} == up ]] && ! grep -qw "${cc}" /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
-        rset "tcp.${d}.cc.${cc}.status" na
-        sub "congestion control ${cc} not available locally, skipped"
-        continue
-      fi
-      tcp_test "tcp.${d}.cc.${cc}" "${d}" 1 "${cc}" "${cc}"
-      if [[ $(rget "tcp.${d}.cc.${cc}.status" na) != ok ]]; then
-        rset "tcp.${d}.cc.${cc}.status" na
+server_loop() {
+  local start last_act now idle peers cur spin=0 tests=0 line clients p role msg prev=""
+  start="$(date +%s)"
+  last_act="${start}"
+  local watch=("${!PORT_ROLE[@]}")
+  while :; do
+    now="$(date +%s)"
+    for p in "${!SRV_PIDS[@]}"; do
+      if ! kill -0 "${SRV_PIDS[${p}]}" 2>/dev/null; then
+        start_iperf_server "${p}" || true
       fi
     done
-  done
-}
-
-udp_one() {
-  local key="$1" rate="$2" len="$3" dur="$4" dir="$5"
-  local args=(-u -b "${rate}M" -l "${len}" -t "${dur}")
-  if [[ ${dir} == down ]]; then
-    args+=(-R)
-  fi
-  local attempt got=0
-  for attempt in 1 2; do
-    if iperf_run "${WORK}/${key}.json" "${dur}" "${args[@]}"; then
-      got=1
-      break
+    peers="$(conn_peers "${watch[@]}")"
+    tests="$(cat "${WORK}"/iperf-*.log 2>/dev/null | grep -c 'Accepted connection' || true)"
+    if [[ -n ${peers} ]]; then
+      last_act="${now}"
+      clients="$(awk '{ print $2 }' <<<"${peers}" | sort -u | paste -sd, -)"
+      cur=""
+      while read -r p _; do
+        role="${PORT_ROLE[${p}]:-}"
+        case "${role}" in
+          main) cur="TCP/UDP test on ${p}" ;;
+          common) cur="port test on ${p}" ;;
+          high) cur="port test on ${p}" ;;
+          ws) cur="WebSocket test on ${p}" ;;
+        esac
+      done <<<"${peers}"
+      msg="${C_GREEN}${G_OK}${C_RESET} client ${clients} ${G_DOT} ${cur}"
+    else
+      msg="${C_DIM}waiting for a client${C_RESET}"
     fi
+    idle=$((now - last_act))
+    line=" ${C_CYAN}${SPIN[$((spin % ${#SPIN[@]}))]}${C_RESET} up $(fmt_time "$((now - start))") ${G_DOT} tests ${tests} ${G_DOT} ${msg}"
+    if ((TIMEOUT_MIN > 0)); then
+      line+=" ${C_DIM}${G_DOT} auto-stop in $(fmt_time "$((TIMEOUT_MIN * 60 - idle))")${C_RESET}"
+    fi
+    if ((TTY_OUT)); then
+      printf '\r\033[K%s' "${line}"
+    elif [[ ${msg} != "${prev}" ]]; then
+      say "${line}"
+      prev="${msg}"
+    fi
+    if ((TIMEOUT_MIN > 0 && idle >= TIMEOUT_MIN * 60)); then
+      if ((TTY_OUT)); then
+        printf '\n'
+      fi
+      say " ${C_DIM}no test for ${TIMEOUT_MIN} min, stopping${C_RESET}"
+      return 0
+    fi
+    spin=$((spin + 1))
     sleep 1
   done
-  if ((got)); then
-    local bps loss jit
-    read -r bps loss jit <<<"$(udp_extract "${WORK}/${key}.json")"
-    rset "${key}.status" ok
-    rset "${key}.mbps" "$(calc "$(num "${bps}") / 1000000" 2)"
-    rset "${key}.loss" "$(calc "$(num "${loss}")" 2)"
-    rset "${key}.jitter" "$(calc "$(num "${jit}")" 3)"
-  else
-    rset "${key}.status" error
-    rset "${key}.mbps" 0
-    rset "${key}.loss" 100
-    rset "${key}.jitter" 0
-    rset "${key}.error" "${IPERF_ERR}"
-  fi
 }
 
-run_udp_ladder() {
-  local d rate stop clean
-  local -a rates=()
-  IFS=, read -ra _rates <<<"${UDP_RATES}"
-  while IFS= read -r rate; do
-    rates+=("${rate}")
-  done < <(printf '%s\n' "${_rates[@]}" | sort -n -u)
-  for d in up down; do
-    stop=0
-    clean=0
-    local contiguous=1
-    for rate in "${rates[@]}"; do
-      if ((stop)); then
-        rset "udp.${d}.${rate}.status" skipped
-        continue
-      fi
-      log "UDP ${d}load at ${rate} Mbit/s"
-      udp_one "udp.${d}.${rate}" "${rate}" "${UDP_LEN}" "${UDP_DURATION}" "${d}"
-      sub "got $(rget "udp.${d}.${rate}.mbps") Mbit/s, loss $(rget "udp.${d}.${rate}.loss")%, jitter $(rget "udp.${d}.${rate}.jitter") ms"
-      if cmp_num "$(rget "udp.${d}.${rate}.loss")" ge 50; then
-        stop=1
-      fi
-      if ((contiguous)) && cmp_num "$(rget "udp.${d}.${rate}.loss")" lt 1 && [[ $(rget "udp.${d}.${rate}.status" error) == ok ]]; then
-        clean="${rate}"
-      else
-        contiguous=0
-      fi
-    done
-    rset "udp.${d}.max_clean" "${clean}"
+STEP_I=0
+STEP_N=0
+STEP_TITLE=""
+STEP_EST=0
+STEP_T0=0
+DONE_EST=0
+TOTAL_EST=1
+RUN_T0=0
+SPIN_I=0
+HAS_CT=0
+HAS_DF=0
+RES_MBPS=0
+RES_RETR=0
+RES_LOSS=0
+RES_JIT=0
+RES_ERR=""
+RES_SAMPLES=""
+IPF_N=0
+
+read -r -d '' IPF_AWK <<'AWK' || true
+function mb(v, u) {
+  if (u ~ /^G/) return v * 1000
+  if (u ~ /^M/) return v
+  if (u ~ /^K/) return v / 1000
+  return v / 1000000
+}
+{
+  line = $0
+  if (line ~ /iperf3: error/) { sub(/.*iperf3: error - /, "", line); err = line; next }
+  gsub(/\[ +/, "[", line)
+  n = split(line, f, /[ \t]+/)
+  if (n < 7 || f[3] != "sec" || f[7] !~ /bits\/sec$/) next
+  id = f[1]
+  if (par > 1) { if (id != "[SUM]") next } else { if (id == "[SUM]") next }
+  rate = mb(f[6], f[7])
+  role = f[n]
+  lt = ""
+  for (i = 8; i <= n; i++) if (f[i] ~ /^[0-9]+\/[0-9]+$/) lt = f[i]
+  if (role == "sender" || role == "receiver") {
+    if (role == "receiver") {
+      fr = rate
+      if (lt != "") { split(lt, q, "/"); rl = q[1]; rt = q[2] }
+      if (f[9] == "ms") rj = f[8]
+    } else {
+      fs = rate
+      if (kind == "tcp" && f[8] ~ /^[0-9]+$/) sr = f[8]
+      if (kind == "udp") {
+        if (lt != "") { split(lt, q, "/"); st = q[2] } else if (f[8] ~ /^[0-9]+$/ && f[9] == "sender") st = f[8]
+      }
+    }
+    next
+  }
+  split(f[2], tt, "-")
+  t = tt[2]
+  samples = samples (samples == "" ? "" : " ") sprintf("%.2f", rate)
+  if (kind == "tcp" && f[8] ~ /^[0-9]+$/ && f[9] != "") ir += f[8]
+  if (kind == "udp" && lt != "") { split(lt, q, "/"); il += q[1]; it += q[2] }
+}
+END {
+  printf "samples=%s\n", samples
+  printf "t=%s\n", t + 0
+  printf "iretr=%d\n", ir
+  printf "ilost=%d\nitotal=%d\n", il, it
+  printf "final=%s\n", (fr == "" ? "" : fr)
+  printf "fsend=%s\n", (fs == "" ? "" : fs)
+  printf "sretr=%s\n", sr
+  printf "rlost=%s\nrtotal=%s\nstotal=%s\n", rl, rt, st
+  printf "jitter=%s\n", rj
+  printf "err=%s\n", err
+}
+AWK
+
+ipf_scan() {
+  local file="$1" kind="$2" par="$3" k v
+  IPF_KV=()
+  while IFS='=' read -r k v; do
+    IPF_KV["${k}"]="${v}"
+  done < <(awk -v kind="${kind}" -v par="${par}" "${IPF_AWK}" "${file}" 2>/dev/null)
+}
+
+declare -A IPF_KV=()
+
+spark() {
+  local vals=("$@") max=0 v out="" idx n=${#SPARK[@]}
+  ((${#vals[@]} > 0)) || return 0
+  if ((${#vals[@]} > 14)); then
+    vals=("${vals[@]: -14}")
+  fi
+  for v in "${vals[@]}"; do
+    v="${v%.*}"
+    ((v > max)) && max="${v}"
   done
-}
-
-probe_bad() {
-  awk -v l="$1" -v b="$2" 'BEGIN { exit !(l >= 25 && l - b >= 25) }'
-}
-
-probe_one() {
-  local d="$1" size="$2" base="${3:-0}" first
-  udp_one "probe.${d}.${size}" "${PROBE_RATE}" "${size}" "${PROBE_DURATION}" "${d}"
-  PROBE_LOSS="$(rget "probe.${d}.${size}.loss" 100)"
-  if probe_bad "${PROBE_LOSS}" "${base}"; then
-    first="${PROBE_LOSS}"
-    sub "loss ${first}%, confirming"
-    udp_one "probe.${d}.${size}" "${PROBE_RATE}" "${size}" "${PROBE_DURATION}" "${d}"
-    PROBE_LOSS="$(rget "probe.${d}.${size}.loss" 100)"
-    if cmp_num "${first}" lt "${PROBE_LOSS}"; then
-      PROBE_LOSS="${first}"
-      rset "probe.${d}.${size}.loss" "${first}"
-    fi
-  fi
-}
-
-run_udp_probe() {
-  local d s loss base hole clean lo hi mid i
-  local sizes=()
-  IFS=, read -ra _raw_sizes <<<"${UDP_SIZES}"
-  while IFS= read -r s; do
-    sizes+=("${s}")
-  done < <(printf '%s\n' "${_raw_sizes[@]}" | sort -n -u)
-  rset probe.sizes "${UDP_SIZES}"
-  for d in up down; do
-    base=""
-    hole=0
-    clean=0
-    for s in "${sizes[@]}"; do
-      if ((hole)); then
-        rset "probe.${d}.${s}.status" skipped
-        continue
-      fi
-      log "UDP ${d}load packet size ${s} B"
-      probe_one "${d}" "${s}" "${base:-0}"
-      loss="${PROBE_LOSS}"
-      sub "loss ${loss}%"
-      if [[ -z ${base} ]]; then
-        base="${loss}"
-      fi
-      if probe_bad "${loss}" "${base}"; then
-        hole="${s}"
-      else
-        clean="${s}"
-      fi
-    done
-    rset "probe.${d}.base_loss" "${base:-0}"
-    if cmp_num "${base:-0}" ge 50; then
-      rset "probe.${d}.state" inconclusive
-      rset "probe.${d}.clean" 0
-      rset "probe.${d}.hole" 0
-      continue
-    fi
-    if ((hole && clean && hole - clean > 6)); then
-      lo="${clean}"
-      hi="${hole}"
-      for ((i = 0; i < 5; i++)); do
-        if ((hi - lo <= 4)); then
-          break
-        fi
-        mid=$(((lo + hi) / 2))
-        log "UDP ${d}load refining packet size ${mid} B"
-        probe_one "${d}" "${mid}" "${base}"
-        loss="${PROBE_LOSS}"
-        sub "loss ${loss}%"
-        if probe_bad "${loss}" "${base}"; then
-          hi="${mid}"
-        else
-          lo="${mid}"
-        fi
-      done
-      clean="${lo}"
-      hole="${hi}"
-    fi
-    rset "probe.${d}.clean" "${clean}"
-    rset "probe.${d}.hole" "${hole}"
-    if ((hole)); then
-      rset "probe.${d}.state" blackhole
+  for v in "${vals[@]}"; do
+    v="${v%.*}"
+    if ((max <= 0)); then
+      idx=0
     else
-      rset "probe.${d}.state" clean
+      idx=$((v * (n - 1) / max))
     fi
+    out+="${SPARK[${idx}]}"
   done
+  printf '%s' "${out}"
 }
 
-ping_parse() {
-  awk '
-    /packet loss/ { for (i = 1; i <= NF; i++) if ($i ~ /%/) { l = $i; gsub("%", "", l) } }
-    /min\/avg\/max/ { split($4, a, "/"); mn = a[1]; av = a[2]; mx = a[3]; md = (a[4] == "" ? 0 : a[4]); have = 1 }
-    END { if (have) printf "%s %s %s %s %s\n", mn, av, mx, md, (l == "" ? 0 : l); else print "NA" }
-  '
+fmt_mbps() {
+  awk -v v="$1" 'BEGIN { v += 0; if (v >= 100) printf "%.0f", v; else if (v >= 10) printf "%.1f", v; else printf "%.2f", v }'
 }
 
-ping_run() {
-  local count="$1" pargs=(-n -q -c "$1" -i 0.2 -W 2)
-  if [[ ${TARGET} == *:* ]]; then
-    pargs+=(-6)
+progress_txt() {
+  local el pct eta done_now
+  el="$(elapsed_s "${STEP_T0}")"
+  done_now="${el}"
+  if ((done_now > STEP_EST)); then
+    done_now="${STEP_EST}"
   fi
-  timeout -k 2 "$((count / 4 + 12))" ping "${pargs[@]}" "${TARGET}" 2>/dev/null | ping_parse || echo NA
+  pct=$(((DONE_EST + done_now) * 100 / TOTAL_EST))
+  ((pct > 99)) && pct=99
+  eta=$((TOTAL_EST - DONE_EST - done_now))
+  ((eta < 0)) && eta=0
+  printf '%s%3d%% %s ETA %s%s' "${C_DIM}" "${pct}" "${G_DOT}" "$(fmt_time "${eta}")" "${C_RESET}"
 }
 
-run_idle_ping() {
-  log "idle latency (ping)"
-  local out mn av mx md loss
-  out="$(ping_run 15)"
-  if [[ ${out} == NA* ]]; then
-    rset ping.status na
-    sub "ping failed (ICMP blocked?), latency checks skipped"
-    return 0
+clip() {
+  local s="$1" max=$((COLS - 2)) plain
+  plain="${s//$'\033'\[+([0-9;])m/}"
+  if ((${#plain} > max)); then
+    printf '%s' "${plain:0:max}"
+  else
+    printf '%s' "${s}"
   fi
-  read -r mn av mx md loss <<<"${out}"
-  loss="$(calc "${loss}" 1)"
-  rset ping.status ok
-  rset ping.min "${mn}"
-  rset ping.avg "${av}"
-  rset ping.max "${mx}"
-  rset ping.jitter "${md}"
-  rset ping.loss "${loss}"
-  sub "rtt min/avg/max ${mn}/${av}/${mx} ms, loss ${loss}%"
 }
 
-run_bloat() {
-  if [[ $(rget ping.status na) != ok ]]; then
-    return 0
+step_begin() {
+  STEP_I=$((STEP_I + 1))
+  STEP_TITLE="$1"
+  STEP_EST="$2"
+  STEP_T0="$(now_us)"
+  if ((TTY_OUT)); then
+    printf ' %s[%d/%d]%s %s%s%s\n' "${C_DIM}" "${STEP_I}" "${STEP_N}" "${C_RESET}" "${C_BOLD}" "${STEP_TITLE}" "${C_RESET}"
+    live_draw "${C_DIM}starting${C_RESET}"
   fi
-  local d out mn av mx md loss ldur pcount bg
-  for d in up down; do
-    log "latency under ${d}load"
-    ldur=$((DURATION + 3))
-    local args=(-t "${ldur}" -P 4)
-    if [[ ${d} == down ]]; then
-      args+=(-R)
-    fi
-    (iperf_run "${WORK}/bloat.${d}.json" "${ldur}" "${args[@]}" || true) &
-    bg=$!
-    BG_PIDS+=("${bg}")
-    sleep 2
-    pcount=$(((DURATION - 1) * 5))
-    ((pcount >= 10)) || pcount=10
-    out="$(ping_run "${pcount}")"
-    wait "${bg}" 2>/dev/null || true
-    if [[ ${out} == NA* ]]; then
-      rset "bloat.${d}.status" na
-      sub "no ping replies under load"
+}
+
+step_phase() {
+  if ((TTY_OUT)); then
+    printf '\r\033[K\033[1A\r\033[K %s[%d/%d]%s %s%s%s %s%s%s %s\n' "${C_DIM}" "${STEP_I}" "${STEP_N}" "${C_RESET}" \
+      "${C_BOLD}" "${STEP_TITLE}" "${C_RESET}" "${C_CYAN}" "${G_ARROW}" "${C_RESET}" "$1"
+  fi
+}
+
+live_draw() {
+  if ((TTY_OUT)); then
+    SPIN_I=$((SPIN_I + 1))
+    printf '\r\033[K%s' "$(clip "   ${C_CYAN}${SPIN[$((SPIN_I % ${#SPIN[@]}))]}${C_RESET} $1   $(progress_txt)")"
+  fi
+}
+
+step_end() {
+  local sev="$1" text="$2" g col
+  case "${sev}" in
+    ok) g="${G_OK}" col="${C_GREEN}" ;;
+    warn) g="${G_WARN}" col="${C_YELLOW}" ;;
+    bad) g="${G_BAD}" col="${C_RED}" ;;
+    *) g="${G_DOT}" col="${C_DIM}" ;;
+  esac
+  DONE_EST=$((DONE_EST + STEP_EST))
+  local out
+  out="$(printf ' %s%s%s %-13s %s' "${col}" "${g}" "${C_RESET}" "${STEP_TITLE}" "${text}")"
+  if ((TTY_OUT)); then
+    printf '\r\033[K\033[1A\r\033[K%s\n' "$(clip "${out}")"
+  else
+    say "${out}"
+  fi
+  STEP_LINES+=("${sev}|${STEP_TITLE}|${text}")
+}
+
+STEP_LINES=()
+
+ipf() {
+  local host="$1" port="$2" dur="$3" kind="$4" par="$5"
+  shift 5
+  local f extra=() attempt rc pid samples cur extra_txt el
+  IPF_N=$((IPF_N + 1))
+  f="${WORK}/ipf.${IPF_N}"
+  if ((HAS_CT)); then
+    extra+=(--connect-timeout 4000)
+  fi
+  if ((par > 1)); then
+    extra+=(-P "${par}")
+  fi
+  for attempt in 1 2 3; do
+    : >"${f}"
+    timeout -k 2 "$((dur + 12))" iperf3 -c "${host}" -p "${port}" -t "${dur}" -i 1 --forceflush \
+      ${extra[@]+"${extra[@]}"} "$@" >"${f}" 2>&1 &
+    pid=$!
+    BG_PIDS+=("${pid}")
+    while kill -0 "${pid}" 2>/dev/null; do
+      ipf_scan "${f}" "${kind}" "${par}"
+      samples="${IPF_KV[samples]:-}"
+      el="${IPF_KV[t]:-0}"
+      el="${el%.*}"
+      if [[ -n ${samples} ]]; then
+        cur="${samples##* }"
+        extra_txt=""
+        if [[ ${kind} == tcp && ${IPF_KV[iretr]:-0} != 0 ]]; then
+          extra_txt="retr ${IPF_KV[iretr]}"
+        elif [[ ${kind} == udp && ${IPF_KV[itotal]:-0} != 0 ]]; then
+          extra_txt="loss $(calc "${IPF_KV[ilost]} * 100 / ${IPF_KV[itotal]}" 1)%"
+        fi
+        read -ra sv <<<"${samples}"
+        live_draw "${C_CYAN}$(spark "${sv[@]}")${C_RESET} ${C_BOLD}$(printf '%7s' "$(fmt_mbps "${cur}")")${C_RESET} Mbit/s  ${el}/${dur}s  ${extra_txt}"
+      else
+        live_draw "${C_DIM}connecting to ${host}:${port}${C_RESET}"
+      fi
+      sleep 0.25
+    done
+    rc=0
+    wait "${pid}" 2>/dev/null || rc=$?
+    ipf_scan "${f}" "${kind}" "${par}"
+    RES_ERR="${IPF_KV[err]:-}"
+    if [[ ${RES_ERR} == *busy* && ${attempt} -lt 3 ]]; then
+      sleep 1.5
       continue
     fi
-    read -r mn av mx md loss <<<"${out}"
-    loss="$(calc "${loss}" 1)"
-    rset "bloat.${d}.status" ok
-    rset "bloat.${d}.avg" "${av}"
-    rset "bloat.${d}.max" "${mx}"
-    rset "bloat.${d}.loss" "${loss}"
-    rset "bloat.${d}.delta" "$(calc "${av} - $(rget ping.avg)" 1)"
-    sub "avg ${av} ms (idle $(rget ping.avg) ms), max ${mx} ms, loss ${loss}%"
+    break
   done
+  RES_SAMPLES="${IPF_KV[samples]:-}"
+  RES_MBPS="${IPF_KV[final]:-}"
+  if [[ -z ${RES_MBPS} ]]; then
+    RES_MBPS=0
+    if [[ -z ${RES_ERR} ]]; then
+      if ((rc == 124 || rc == 137)); then
+        RES_ERR="timed out"
+      else
+        RES_ERR="no result"
+      fi
+    fi
+  fi
+  RES_RETR="${IPF_KV[sretr]:-${IPF_KV[iretr]:-0}}"
+  [[ -n ${RES_RETR} ]] || RES_RETR=0
+  RES_JIT="${IPF_KV[jitter]:-0}"
+  [[ -n ${RES_JIT} ]] || RES_JIT=0
+  RES_LOSS=0
+  if [[ ${kind} == udp ]]; then
+    local rl="${IPF_KV[rlost]:-}" rt="${IPF_KV[rtotal]:-}" st="${IPF_KV[stotal]:-}"
+    if [[ -n ${st} && ${st} -gt 0 ]]; then
+      RES_LOSS="$(awk -v rl="${rl:-0}" -v rt="${rt:-0}" -v st="${st}" 'BEGIN { got = rt - rl; if (got < 0) got = 0; if (got < st * 0.5) l = 100 * (1 - got / st); else if (rt > 0) l = 100 * rl / rt; else l = 0; if (l < 0) l = 0; printf "%.2f", l }')"
+    elif [[ -n ${rt} && ${rt} -gt 0 ]]; then
+      RES_LOSS="$(calc "${rl:-0} * 100 / ${rt}" 2)"
+    elif [[ -z ${RES_ERR} ]]; then
+      RES_LOSS=100
+    fi
+  fi
+  if [[ -z ${RES_ERR} ]] && cmp_num "${RES_MBPS}" le 0 && [[ ${kind} == tcp ]]; then
+    RES_ERR="stalled (0 Mbit/s)"
+  fi
+  [[ -z ${RES_ERR} ]]
+}
+
+lat_start() {
+  local dur="$1" out="$2"
+  if [[ ${LAT_MODE} == icmp ]]; then
+    ping -n -i 0.2 -w "${dur}" -W 1 "${T_HOST}" >"${out}" 2>&1 &
+  else
+    tcp_sampler "${dur}" >"${out}" 2>&1 &
+  fi
+  LAT_PID=$!
+  BG_PIDS+=("${LAT_PID}")
+}
+
+lat_wait() {
+  wait "${LAT_PID}" 2>/dev/null || true
+}
+
+tcp_sampler() {
+  local dur="$1" end s e now
+  end=$(($(date +%s) + dur))
+  while (($(date +%s) < end)); do
+    s="$(now_us)"
+    if timeout 1 bash -c "exec 3<>/dev/tcp/${T_HOST}/${LAT_PORT}" 2>/dev/null; then
+      e="$(now_us)"
+      now=$((e - s))
+      printf 'time=%d.%03d ms\n' "$((now / 1000))" "$((now % 1000))"
+    else
+      printf 'lost\n'
+    fi
+    sleep 0.2
+  done
+}
+
+lat_parse() {
+  awk '
+    /time=/ { v = $0; sub(/.*time=/, "", v); sub(/ .*/, "", v); v += 0; n++; s += v; if (n == 1 || v < mn) mn = v; if (v > mx) mx = v; if (n > 1) { d = v - last; if (d < 0) d = -d; js += d }; last = v }
+    /^lost/ { lost++ }
+    /packets transmitted/ { tx = $1 }
+    END {
+      if (tx == "") tx = n + lost
+      loss = (tx > 0) ? 100 * (tx - n) / tx : 100
+      if (loss < 0) loss = 0
+      printf "%d %.2f %.2f %.2f %.2f %.1f\n", n, (n ? s / n : 0), mn, mx, (n > 1 ? js / (n - 1) : 0), loss
+    }' "$1"
+}
+
+LAT_MODE="icmp"
+LAT_PORT=0
+LAT_PID=0
+
+profile_setup() {
+  case "${PROFILE}" in
+    quick)
+      DUR=3
+      OMIT=0
+      UDUR=2
+      PDUR=2
+      PAR_DEF=4
+      UDP_FRACS="10 60"
+      UDP_CAP=300
+      ;;
+    deep)
+      DUR=10
+      OMIT=1
+      UDUR=4
+      PDUR=5
+      PAR_DEF=8
+      UDP_FRACS="10 25 50 75 100 120"
+      UDP_CAP=1000
+      ;;
+    *)
+      DUR=4
+      OMIT=1
+      UDUR=2
+      PDUR=3
+      PAR_DEF=4
+      UDP_FRACS="10 50 90"
+      UDP_CAP=500
+      ;;
+  esac
+  PAR="${PARALLEL:-${PAR_DEF}}"
+}
+
+omit_args() {
+  if ((OMIT > 0)); then
+    printf '%s\n' -O "${OMIT}"
+  fi
+}
+
+dir_word() {
+  if [[ $1 == up ]]; then printf 'upload'; else printf 'download'; fi
+}
+
+rev_arg() {
+  if [[ $1 == down ]]; then
+    printf '%s\n' -R
+  fi
+}
+
+stability() {
+  awk -v s="$1" 'BEGIN { n = split(s, a, " "); if (n < 3) { print 0; exit } ; for (i = 2; i <= n; i++) { t += a[i]; c++ } ; m = t / c; if (m <= 0) { print 1; exit } ; for (i = 2; i <= n; i++) v += (a[i] - m) ^ 2; printf "%.3f", sqrt(v / c) / m }'
+}
+
+test_latency() {
+  step_begin "Latency" 3
+  local f="${WORK}/lat0" st
+  LAT_MODE="icmp"
+  ping -n -c 10 -i 0.2 -W 1 "${T_HOST}" >"${f}" 2>&1 &
+  local pid=$!
+  BG_PIDS+=("${pid}")
+  while kill -0 "${pid}" 2>/dev/null; do
+    local last
+    last="$(grep -o 'time=[0-9.]* ms' "${f}" 2>/dev/null | tail -n 1 || true)"
+    live_draw "ping ${T_HOST}  ${last#time=}"
+    sleep 0.25
+  done
+  wait "${pid}" 2>/dev/null || true
+  read -r n avg mn mx jit loss <<<"$(lat_parse "${f}")"
+  if ((n == 0)); then
+    LAT_MODE="tcp"
+    LAT_PORT="${T_HIGH}"
+    if [[ ${T_WS} != 0 ]]; then
+      LAT_PORT="${T_WS}"
+    fi
+    lat_start 3 "${f}"
+    while kill -0 "${LAT_PID}" 2>/dev/null; do
+      live_draw "ICMP blocked, timing TCP connects to port ${LAT_PORT}"
+      sleep 0.25
+    done
+    lat_wait
+    read -r n avg mn mx jit loss <<<"$(lat_parse "${f}")"
+  fi
+  if ((n == 0)); then
+    rset lat.ok 0
+    step_end bad "no reply (ICMP and TCP)"
+    return 0
+  fi
+  rset lat.ok 1
+  rset lat.mode "${LAT_MODE}"
+  rset lat.avg "${avg}"
+  rset lat.min "${mn}"
+  rset lat.max "${mx}"
+  rset lat.jitter "${jit}"
+  rset lat.loss "${loss}"
+  st=ok
+  if cmp_num "${loss}" gt 0 || cmp_num "${jit}" gt 10; then
+    st=warn
+  fi
+  local how=""
+  [[ ${LAT_MODE} == tcp ]] && how=" ${C_DIM}(tcp connect)${C_RESET}"
+  step_end "${st}" "$(calc "${avg}" 1) ms ${G_DOT} jitter $(calc "${jit}" 1) ms ${G_DOT} loss ${loss}%${how}"
+}
+
+test_tcp() {
+  local d="$1" w st="ok" single multi oa=() ra=()
+  w="$(dir_word "${d}")"
+  mapfile -t oa < <(omit_args)
+  mapfile -t ra < <(rev_arg "${d}")
+  step_begin "TCP ${w}" "$(((DUR + OMIT + 1) * 2))"
+  step_phase "1 stream"
+  if ipf "${T_HOST}" "${T_MAIN}" "${DUR}" tcp 1 ${oa[@]+"${oa[@]}"} ${ra[@]+"${ra[@]}"}; then
+    rset "tcp.${d}.single" "${RES_MBPS}"
+    rset "tcp.${d}.single_retr" "${RES_RETR}"
+  else
+    rset "tcp.${d}.single_err" "${RES_ERR}"
+  fi
+  step_phase "${PAR} streams + ping under load"
+  local lf="${WORK}/lat-${d}"
+  if [[ $(rget lat.ok 0) == 1 ]]; then
+    lat_start "$((DUR + OMIT))" "${lf}"
+  fi
+  if ipf "${T_HOST}" "${T_MAIN}" "${DUR}" tcp "${PAR}" ${oa[@]+"${oa[@]}"} ${ra[@]+"${ra[@]}"}; then
+    rset "tcp.${d}.multi" "${RES_MBPS}"
+    rset "tcp.${d}.multi_retr" "${RES_RETR}"
+    rset "tcp.${d}.cv" "$(stability "${RES_SAMPLES}")"
+  else
+    rset "tcp.${d}.multi_err" "${RES_ERR}"
+  fi
+  if [[ $(rget lat.ok 0) == 1 ]]; then
+    lat_wait
+    local n avg mn mx jit loss
+    read -r n avg mn mx jit loss <<<"$(lat_parse "${lf}")"
+    if ((n > 0)) && has "tcp.${d}.multi"; then
+      rset "bloat.${d}.loaded" "${avg}"
+      rset "bloat.${d}.max" "${mx}"
+      rset "bloat.${d}.inc" "$(awk -v a="${avg}" -v b="$(rget lat.avg 0)" 'BEGIN { d = a - b; if (d < 0) d = 0; printf "%.1f", d }')"
+    fi
+  fi
+  single="$(rget "tcp.${d}.single")"
+  multi="$(rget "tcp.${d}.multi")"
+  if [[ -z ${single} && -z ${multi} ]]; then
+    step_end bad "failed: $(rget "tcp.${d}.single_err" "$(rget "tcp.${d}.multi_err")")"
+    return 0
+  fi
+  rset "tcp.${d}.best" "$(max_of "${single:-0}" "${multi:-0}")"
+  local txt
+  txt="1 stream $(fmt_mbps "${single:-0}") ${G_DOT} ${PAR} streams $(fmt_mbps "${multi:-0}") Mbit/s"
+  if has "bloat.${d}.inc"; then
+    txt+=" ${G_DOT} ping +$(rget "bloat.${d}.inc") ms under load"
+    if cmp_num "$(rget "bloat.${d}.inc")" ge 30; then
+      st=warn
+    fi
+  fi
+  if [[ -n ${single} && -n ${multi} ]] && cmp_num "$(ratio "${multi}" "${single}")" ge 2; then
+    st=warn
+  fi
+  step_end "${st}" "${txt}"
+}
+
+udp_ladder() {
+  local d="$1" tcp rates=() r fr last=0 first_loss="" ra=() prev=0
+  mapfile -t ra < <(rev_arg "${d}")
+  tcp="$(rget "tcp.${d}.best" 0)"
+  if cmp_num "${tcp}" le 0; then
+    tcp=100
+  fi
+  for fr in ${UDP_FRACS}; do
+    if ((fr == 10)) && [[ ${#rates[@]} -eq 0 ]]; then
+      r=10
+    else
+      r="$(awk -v t="${tcp}" -v f="${fr}" -v c="${UDP_CAP}" 'BEGIN { r = int(t * f / 100); if (r > c) r = c; if (r < 10) r = 10; print r }')"
+    fi
+    if ((r > prev)); then
+      rates+=("${r}")
+      prev="${r}"
+    fi
+  done
+  for r in "${rates[@]}"; do
+    step_phase "$(dir_word "${d}") ${r} Mbit/s"
+    if ! ipf "${T_HOST}" "${T_MAIN}" "${UDUR}" udp 1 -u -b "${r}M" -l 1200 ${ra[@]+"${ra[@]}"}; then
+      if [[ -z ${first_loss} ]]; then
+        first_loss=100
+      fi
+      break
+    fi
+    local limit=2
+    if [[ -z ${first_loss} ]]; then
+      first_loss="${RES_LOSS}"
+      rset "udp.${d}.jitter" "${RES_JIT}"
+      limit=10
+    else
+      limit="$(awk -v b="${first_loss}" 'BEGIN { l = b + 1.5; if (l < 2) l = 2; print l }')"
+    fi
+    if cmp_num "${RES_LOSS}" gt "${limit}"; then
+      rset "udp.${d}.fail_rate" "${r}"
+      rset "udp.${d}.fail_loss" "${RES_LOSS}"
+      break
+    fi
+    last="${r}"
+  done
+  rset "udp.${d}.ceiling" "${last}"
+  rset "udp.${d}.lowloss" "${first_loss:-100}"
+  rset "udp.${d}.top_tested" "${rates[-1]}"
+}
+
+test_udp() {
+  local n
+  n="$(wc -w <<<"${UDP_FRACS}")"
+  step_begin "UDP ladder" "$(((UDUR + 1) * n * 2))"
+  udp_ladder up
+  udp_ladder down
+  local st=ok cu cd lu ld
+  cu="$(rget udp.up.ceiling 0)"
+  cd="$(rget udp.down.ceiling 0)"
+  lu="$(rget udp.up.lowloss 0)"
+  ld="$(rget udp.down.lowloss 0)"
+  if cmp_num "${lu}" ge 1 || cmp_num "${ld}" ge 1; then
+    st=warn
+  fi
+  if ((cu == 0 || cd == 0)); then
+    st=bad
+  fi
+  local tu td
+  tu="$(rget tcp.up.best 0)"
+  td="$(rget tcp.down.best 0)"
+  if udp_throttled up || udp_throttled down; then
+    [[ ${st} == bad ]] || st=warn
+  fi
+  step_end "${st}" "clean up to: down ${cd} ${G_DOT} up ${cu} Mbit/s ${G_DOT} loss at 10M $(calc "${ld}" 1)% / $(calc "${lu}" 1)%"
+  : "${tu}${td}"
+}
+
+udp_throttled() {
+  local d="$1" tcp ceil ref
+  tcp="$(rget "tcp.${d}.best" 0)"
+  ceil="$(rget "udp.${d}.ceiling" 0)"
+  ref="$(min_of "${tcp}" "${UDP_CAP}")"
+  cmp_num "${tcp}" ge 20 && cmp_num "${ceil}" lt "$(calc "${ref} * 0.5" 1)" && has "udp.${d}.fail_rate"
+}
+
+mtu_probe() {
+  local d="$1" size="$2" ra=() df=()
+  mapfile -t ra < <(rev_arg "${d}")
+  if ((HAS_DF)); then
+    df=(--dont-fragment)
+  fi
+  step_phase "$(dir_word "${d}") ${size} B payload ($((size + 28)) B packet)"
+  if ! ipf "${T_HOST}" "${T_MAIN}" 1 udp 1 -u -b 2M -l "${size}" ${df[@]+"${df[@]}"} ${ra[@]+"${ra[@]}"}; then
+    return 1
+  fi
+  cmp_num "${RES_LOSS}" lt 50
+}
+
+mtu_search() {
+  local d="$1" lo=548 hi=1472 mid
+  if mtu_probe "${d}" 1472; then
+    rset "mtu.${d}" 1500
+    return 0
+  fi
+  if ! mtu_probe "${d}" "${lo}"; then
+    rset "mtu.${d}" 0
+    return 0
+  fi
+  while ((hi - lo > 1)); do
+    mid=$(((lo + hi) / 2))
+    if mtu_probe "${d}" "${mid}"; then
+      lo="${mid}"
+    else
+      hi="${mid}"
+    fi
+  done
+  rset "mtu.${d}" "$((lo + 28))"
+  rset "mtu.${d}.payload" "${lo}"
+}
+
+test_mtu() {
+  step_begin "Path MTU" 4
+  mtu_search up
+  mtu_search down
+  local mu md st=ok txt
+  mu="$(rget mtu.up 0)"
+  md="$(rget mtu.down 0)"
+  if ((mu == 1500 && md == 1500)); then
+    txt="1500 both ways (no black hole)"
+  else
+    st=bad
+    txt="$(mtu_word "${md}") down ${G_DOT} $(mtu_word "${mu}") up"
+    if ((mu > 0 && mu < 1500)) || ((md > 0 && md < 1500)); then
+      txt+=" ${G_DOT} bigger packets are dropped"
+    fi
+  fi
+  step_end "${st}" "${txt}"
+}
+
+mtu_word() {
+  if (($1 == 0)); then printf 'unknown'; else printf '%s' "$1"; fi
+}
+
+port_pair_tcp() {
+  local d="$1" ra=()
+  mapfile -t ra < <(rev_arg "${d}")
+  local p
+  for p in "${T_COMMON}" "${T_HIGH}"; do
+    step_phase "TCP $(dir_word "${d}") on port ${p}${2:+ (confirming)}"
+    if ipf "${T_HOST}" "${p}" "${PDUR}" tcp 1 ${ra[@]+"${ra[@]}"}; then
+      rset "port.${d}.tcp.${p}" "${RES_MBPS}"
+    else
+      rset "port.${d}.tcp.${p}" 0
+      rset "port.${d}.tcp.${p}.err" "${RES_ERR}"
+    fi
+  done
+}
+
+port_pair_udp() {
+  local d="$1" ra=() rate p
+  mapfile -t ra < <(rev_arg "${d}")
+  rate="$(rget "udp.${d}.ceiling" 0)"
+  if ((rate <= 0)); then
+    rate=10
+  fi
+  rate="$(min_of "${rate}" 100)"
+  for p in "${T_COMMON}" "${T_HIGH}"; do
+    step_phase "UDP $(dir_word "${d}") ${rate} Mbit/s on port ${p}"
+    if ipf "${T_HOST}" "${p}" 2 udp 1 -u -b "${rate}M" -l 1200 ${ra[@]+"${ra[@]}"} ||
+      { sleep 0.5 && ipf "${T_HOST}" "${p}" 2 udp 1 -u -b "${rate}M" -l 1200 ${ra[@]+"${ra[@]}"}; }; then
+      rset "port.${d}.udp.${p}" "${RES_LOSS}"
+    else
+      rset "port.${d}.udp.${p}" 100
+    fi
+  done
+  rset "port.${d}.udp_rate" "${rate}"
+}
+
+test_port() {
+  local dirs=(down) est
+  if [[ ${PROFILE} == deep ]]; then
+    dirs=(down up)
+  fi
+  est=$(((PDUR + 1) * 2 * ${#dirs[@]} + 7 * ${#dirs[@]}))
+  if skipped udp; then
+    est=$(((PDUR + 1) * 2 * ${#dirs[@]}))
+  fi
+  step_begin "Port shaping" "${est}"
+  if [[ ${T_COMMON} == "${T_HIGH}" ]]; then
+    step_end warn "skipped: needs two different ports"
+    return 0
+  fi
+  if ! port_open "${T_HOST}" "${T_COMMON}" 3; then
+    step_end warn "skipped: port ${T_COMMON} not reachable"
+    return 0
+  fi
+  local d
+  if cmp_num "$(rget tcp.down.best 0)" le 0; then
+    step_end warn "skipped: TCP does not pass on the main port"
+    return 0
+  fi
+  for d in "${dirs[@]}"; do
+    port_pair_tcp "${d}"
+    if [[ -n $(rget "port.${d}.tcp.${T_COMMON}.err") && $(rget "port.${d}.tcp.${T_COMMON}" 0) == 0 && $(rget "port.${d}.tcp.${T_HIGH}" 0) != 0 ]]; then
+      if [[ $(rget "port.${d}.tcp.${T_COMMON}.err") != *stalled* ]]; then
+        rset port.skipped 1
+        step_end warn "skipped: port ${T_COMMON} is not a bwtest server ($(rget "port.${d}.tcp.${T_COMMON}.err"))"
+        return 0
+      fi
+    fi
+    if ! skipped udp; then
+      port_pair_udp "${d}"
+    fi
+  done
+  local st=ok txt="" found=0 a b r lc lh
+  for d in "${dirs[@]}"; do
+    a="$(rget "port.${d}.tcp.${T_COMMON}" 0)"
+    b="$(rget "port.${d}.tcp.${T_HIGH}" 0)"
+    if port_differs "${a}" "${b}"; then
+      local a1="${a}" b1="${b}"
+      port_pair_tcp "${d}" "again"
+      a="$(awk -v x="${a1}" -v y="$(rget "port.${d}.tcp.${T_COMMON}" 0)" 'BEGIN { printf "%.2f", (x + y) / 2 }')"
+      b="$(awk -v x="${b1}" -v y="$(rget "port.${d}.tcp.${T_HIGH}" 0)" 'BEGIN { printf "%.2f", (x + y) / 2 }')"
+      rset "port.${d}.tcp.${T_COMMON}" "${a}"
+      rset "port.${d}.tcp.${T_HIGH}" "${b}"
+    fi
+    if port_differs "${a}" "${b}"; then
+      found=1
+      rset "port.${d}.tcp_shaped" 1
+    fi
+    if has "port.${d}.udp.${T_COMMON}"; then
+      lc="$(rget "port.${d}.udp.${T_COMMON}")"
+      lh="$(rget "port.${d}.udp.${T_HIGH}")"
+      r="$(awk -v a="${lc}" -v b="${lh}" 'BEGIN { d = a - b; if (d < 0) d = -d; print (d >= 5) ? 1 : 0 }')"
+      if ((r)); then
+        found=1
+        rset "port.${d}.udp_shaped" 1
+      fi
+    fi
+  done
+  d=down
+  a="$(rget "port.${d}.tcp.${T_COMMON}" 0)"
+  b="$(rget "port.${d}.tcp.${T_HIGH}" 0)"
+  txt="TCP ${T_COMMON}: $(fmt_mbps "${a}") vs ${T_HIGH}: $(fmt_mbps "${b}") Mbit/s"
+  if has "port.${d}.udp.${T_COMMON}"; then
+    txt+=" ${G_DOT} UDP loss $(calc "$(rget "port.${d}.udp.${T_COMMON}")" 1)% vs $(calc "$(rget "port.${d}.udp.${T_HIGH}")" 1)%"
+  fi
+  if ((found)); then
+    st=warn
+    txt="shaping found ${G_DOT} ${txt}"
+  else
+    txt="none ${G_DOT} ${txt}"
+  fi
+  rset port.shaped "${found}"
+  step_end "${st}" "${txt}"
+}
+
+port_differs() {
+  local need=1.5
+  if cmp_num "$(max_of "$(rget udp.down.lowloss 0)" "$(rget udp.up.lowloss 0)")" ge 0.5; then
+    need=2.5
+  fi
+  awk -v a="$1" -v b="$2" -v need="${need}" 'BEGIN { hi = (a > b) ? a : b; lo = (a > b) ? b : a; exit !(hi - lo >= 3 && (lo <= 0 || hi / lo >= need)) }'
 }
 
 proc_ticks() {
   awk '{ print $14 + $15 }' "/proc/$1/stat" 2>/dev/null || echo 0
 }
 
-now_ms() {
-  date +%s%3N
-}
-
-ws_measure() {
-  local d="$1" key="$2" wpid="$3" args=(-t "${DURATION}" -O "${OMIT}")
-  if [[ ${d} == down ]]; then
-    args+=(-R)
+test_ws() {
+  local dirs=(down)
+  if [[ ${PROFILE} == deep ]]; then
+    dirs=(down up)
   fi
-  local clk k0 k1 t0 t1 elapsed cpu bps
-  clk="$(getconf CLK_TCK 2>/dev/null || echo 100)"
-  k0="$(proc_ticks "${wpid}")"
-  t0="$(now_ms)"
-  if iperf_run "${WORK}/${key}.json" "${DURATION}" "${args[@]}"; then
-    t1="$(now_ms)"
-    k1="$(proc_ticks "${wpid}")"
-    elapsed="$(calc "(${t1} - ${t0}) / 1000" 3)"
-    cpu="$(calc "(${k1} - ${k0}) / ${clk} / (${elapsed} > 0 ? ${elapsed} : 1) * 100" 0)"
-    read -r bps _ _ _ <<<"$(tcp_extract "${WORK}/${key}.json")"
-    if cmp_num "$(num "${bps}")" le 0; then
-      IPERF_ERR="stalled: no data transferred"
-      return 1
-    fi
-    rset "${key}.status" ok
-    rset "${key}.mbps" "$(calc "$(num "${bps}") / 1000000" 2)"
-    rset "${key}.cpu" "${cpu}"
+  step_begin "WebSocket" "$(((DUR + 2) * ${#dirs[@]} + 1))"
+  if [[ ${T_WS} == 0 ]]; then
+    step_end warn "skipped: server has no WebSocket port"
     return 0
   fi
-  return 1
-}
-
-run_ws() {
-  if ! ensure_wstunnel; then
-    rset ws.status error
-    rset ws.error "wstunnel unavailable (use --wstunnel-binary)"
+  if [[ -z ${T_TOKEN} ]]; then
+    step_end warn "skipped: needs the connect code (token), not just the IP"
     return 0
   fi
-  local lport hostref="${TARGET}" wpid bd
-  for bd in up down; do
-    if [[ -z $(rget "tcp.${bd}.single.status" "") ]]; then
-      tcp_test "tcp.${bd}.single" "${bd}" 1 "" "single stream (WS baseline)"
-    fi
-  done
-  if [[ ${TARGET} == *:* ]]; then
-    hostref="[${TARGET}]"
+  if [[ -z ${WST_BIN} ]]; then
+    step_end warn "skipped: wstunnel not available on this machine"
+    return 0
   fi
-  lport="$(pick_port)"
-  log "starting wstunnel client -> ws://${hostref}:${WS_PORT}"
-  env -u NO_COLOR "${WST_BIN}" client -L "tcp://${lport}:127.0.0.1:${PORT}" "ws://${hostref}:${WS_PORT}" >"${WORK}/wst-client.log" 2>&1 &
+  local lport wpid
+  lport="$(random_port)"
+  step_phase "starting tunnel"
+  env -u NO_COLOR "${WST_BIN}" client --http-upgrade-path-prefix "${T_TOKEN}" \
+    -L "tcp://127.0.0.1:${lport}:127.0.0.1:${T_MAIN}" "ws://${T_HOST_URL}:${T_WS}" >"${WORK}/wst-client.log" 2>&1 &
   wpid=$!
   BG_PIDS+=("${wpid}")
-  if ! wait_listen "${lport}" 40; then
-    rset ws.status error
-    rset ws.error "wstunnel client did not start"
+  if ! wait_listen "${lport}" 25; then
+    step_end warn "skipped: tunnel did not start"
     return 0
   fi
-  local d saved_host="${T_HOST}" saved_port="${T_PORT}" saved_retries="${IPERF_RETRIES}" ok_any=0 raw w
-  T_HOST=127.0.0.1
-  T_PORT="${lport}"
-  IPERF_RETRIES=3
-  for d in down up; do
-    log "WS ${d}load through wstunnel"
-    if ws_measure "${d}" "ws.${d}" "${wpid}"; then
-      ok_any=1
-      sub "$(rget "ws.${d}.mbps") Mbit/s, wstunnel client CPU $(rget "ws.${d}.cpu")%"
+  local d ra=() t0 t1 hz w0 w1
+  hz="$(getconf CLK_TCK 2>/dev/null || echo 100)"
+  for d in "${dirs[@]}"; do
+    mapfile -t ra < <(rev_arg "${d}")
+    step_phase "$(dir_word "${d}") through ws://${T_HOST}:${T_WS}"
+    t0="$(proc_ticks "${wpid}")"
+    w0="$(now_us)"
+    if ipf 127.0.0.1 "${lport}" "${DUR}" tcp 1 ${ra[@]+"${ra[@]}"}; then
+      rset "ws.${d}" "${RES_MBPS}"
     else
-      rset "ws.${d}.status" error
-      rset "ws.${d}.mbps" 0
-      rset "ws.${d}.error" "${IPERF_ERR}"
-      sub "failed: ${IPERF_ERR}"
-      if ((!ok_any)); then
-        break
-      fi
+      rset "ws.${d}" 0
+      rset "ws.${d}.err" "${RES_ERR}"
     fi
+    t1="$(proc_ticks "${wpid}")"
+    w1="$(now_us)"
+    rset "ws.${d}.cpu" "$(awk -v a="${t0}" -v b="${t1}" -v hz="${hz}" -v us="$((w1 - w0))" 'BEGIN { if (us <= 0) { print 0; exit } ; printf "%.0f", 100 * (b - a) / hz / (us / 1000000) }')"
   done
-  for d in down up; do
-    [[ $(rget "ws.${d}.status" error) == ok ]] || continue
-    raw="$(single_best "${d}")"
-    w="$(rget "ws.${d}.mbps")"
-    if cmp_num "${raw}" gt 0 && cmp_num "${w}" le "$(calc "${raw} * 0.5" 2)"; then
-      log "WS ${d}load much slower than raw TCP, confirming"
-      if ws_measure "${d}" "ws.${d}.re" "${wpid}" && cmp_num "$(rget "ws.${d}.re.mbps")" gt "${w}"; then
-        rset "ws.${d}.mbps" "$(rget "ws.${d}.re.mbps")"
-        rset "ws.${d}.cpu" "$(rget "ws.${d}.re.cpu")"
-        sub "second run: $(rget "ws.${d}.mbps") Mbit/s"
-      fi
-    fi
-  done
-  T_HOST="${saved_host}"
-  T_PORT="${saved_port}"
-  IPERF_RETRIES="${saved_retries}"
-  kill_tree "${wpid}"
-  wait "${wpid}" 2>/dev/null || true
-  for d in down up; do
-    [[ $(rget "ws.${d}.status" error) == ok ]] || continue
-    raw="$(single_best "${d}")"
-    w="$(rget "ws.${d}.mbps")"
-    if cmp_num "${w}" ge "$(calc "${raw} * 1.25" 2)" && cmp_num "$(calc "${w} - ${raw}" 2)" ge 2; then
-      tcp_test "tcp.${d}.recheck2" "${d}" 1 "" "single stream (confirming)"
-    fi
-  done
-  if ((ok_any)); then
-    rset ws.status ok
-  else
-    rset ws.status error
-    rset ws.error "$(rget ws.down.error "$(rget ws.up.error "no result")")"
+  kill "${wpid}" 2>/dev/null || true
+  local w raw st=ok txt
+  w="$(rget ws.down 0)"
+  raw="$(rget tcp.down.single 0)"
+  if cmp_num "${w}" le 0; then
+    step_end warn "tunnel test failed: $(rget ws.down.err unknown)"
+    return 0
   fi
+  rset ws.ok 1
+  txt="$(fmt_mbps "${w}") vs $(fmt_mbps "${raw}") Mbit/s raw TCP (download) ${G_DOT} tunnel CPU $(rget ws.down.cpu 0)%"
+  local rr
+  rr="$(ratio "${w}" "${raw}")"
+  if cmp_num "${rr}" ge 1.25 || cmp_num "${rr}" le 0.6; then
+    st=warn
+  fi
+  step_end "${st}" "${txt}"
 }
 
-dir_label() {
-  if [[ $1 == up ]]; then echo "upload"; else echo "download"; fi
-}
-
-vtext() {
-  local key="$1"
-  shift
-  case "${key}" in
-    healthy) printf 'No problems detected: the link looks healthy.' ;;
-    tcp_fail) printf 'TCP %s test failed or stalled (%s). Check the firewall and the server; an MTU black hole or heavy loss can also freeze TCP.' "$@" ;;
-    per_flow) printf 'Per-flow shaping or DPI suspected on %s: %s parallel streams reach %s Mbit/s but a single stream only %s Mbit/s (x%s). Use several parallel connections, or check whether the ISP throttles single flows.' "$@" ;;
-    window_hint) printf 'With %s ms RTT and few retransmits, the single-stream limit may just be the TCP window: try BBR and larger net.ipv4.tcp_rmem / tcp_wmem.' "$@" ;;
-    asymmetric) printf 'Asymmetric path: %s reaches %s Mbit/s but %s only %s Mbit/s (x%s slower). The two directions are routed or limited differently.' "$@" ;;
-    mtu_hole) printf 'MTU black hole on the %s path: UDP payloads up to %s bytes pass, %s bytes and larger are dropped. Keep IP packets under %s bytes: set the interface MTU to about %s (subtract the overhead if it is inside a tunnel: WireGuard about 60, udp2raw more) and clamp TCP: iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss %s' "$@" ;;
-    multi_loss) printf 'Multi-stream beats single-stream on %s (%s streams %s vs %s Mbit/s) because random packet loss limits each TCP flow; this is loss, not per-flow shaping. Fix the loss first.' "$@" ;;
-    udp_vs_tcp) printf 'On %s UDP passes cleanly at %s Mbit/s while one TCP flow only gets %s Mbit/s: the limit is applied to TCP flows, not to the link.' "$@" ;;
-    retrans_high) printf 'High TCP retransmits on %s: %s%% of packets (retransmits single/multi: %s). The path is losing packets: congestion, a policer or a bad link.' "$@" ;;
-    loss_low) printf 'Packet loss of %s%% on %s even at only %s Mbit/s: the path is lossy (random loss, bad link or aggressive policing).' "$@" ;;
-    udp_ceiling) printf 'Highest UDP rate with loss under 1%%: upload %s, download %s (Mbit/s).' "$@" ;;
-    cc_bbr) printf 'BBR beats CUBIC on %s (%s vs %s Mbit/s): loss is hurting loss-based congestion control. Enable BBR: sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr' "$@" ;;
-    ws_faster) printf 'WebSocket is faster than raw TCP on %s (%s vs %s Mbit/s): plain TCP looks shaped while web-like traffic is not. A WS (or CDN-style) transport is worth using.' "$@" ;;
-    ws_slow_cpu) printf 'WebSocket is much slower than raw TCP on %s (%s vs %s Mbit/s) and wstunnel uses %s%% of a core: the tunnel is CPU bound. Use a faster CPU or a lighter transport.' "$@" ;;
-    ws_slow_shape) printf 'WebSocket is much slower than raw TCP on %s (%s vs %s Mbit/s) while the tunnel CPU is fine (%s%%): WS/HTTP traffic is probably shaped on this port, or the WS path is worse.' "$@" ;;
-    ws_ok) printf 'WebSocket overhead is small on %s (%s vs %s Mbit/s raw TCP).' "$@" ;;
-    ws_fail) printf 'WebSocket test failed (%s). Is the wstunnel server running and TCP port %s open?' "$@" ;;
-    bloat) printf 'Bufferbloat under %s load: latency rises from %s ms to %s ms (+%s ms). Use fq_codel/cake (SQM) or a shaper slightly below line rate on the bottleneck.' "$@" ;;
-    *) printf '%s' "${key}" ;;
-  esac
+test_cc() {
+  step_begin "BBR vs CUBIC" "$(((DUR + OMIT + 1) * 2))"
+  local avail oa=()
+  avail="$(cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || true)"
+  if [[ ${avail} != *bbr* ]]; then
+    step_end warn "skipped: bbr is not available on this machine (modprobe tcp_bbr)"
+    return 0
+  fi
+  mapfile -t oa < <(omit_args)
+  local cc
+  for cc in cubic bbr; do
+    step_phase "upload with ${cc}"
+    if ipf "${T_HOST}" "${T_MAIN}" "${DUR}" tcp 1 -C "${cc}" ${oa[@]+"${oa[@]}"}; then
+      rset "cc.${cc}" "${RES_MBPS}"
+    else
+      rset "cc.${cc}" 0
+    fi
+  done
+  step_end ok "upload: bbr $(fmt_mbps "$(rget cc.bbr 0)") vs cubic $(fmt_mbps "$(rget cc.cubic 0)") Mbit/s"
 }
 
 add_verdict() {
-  local sev="$1" key="$2"
-  shift 2
-  VERDICT_SEV+=("${sev}")
-  VERDICT_KEY+=("${key}")
-  VERDICT_MSG+=("$(vtext "${key}" "$@")")
+  VERDICT_SEV+=("$1")
+  VERDICT_MSG+=("$2")
 }
 
 compute_verdicts() {
-  local d s m ratio pct rtt label
-  rtt="$(rget ping.avg 0)"
-  if want tcp; then
-    for d in up down; do
-      label="$(dir_label "${d}")"
-      s="$(single_best "${d}")"
-      m="$(rget "tcp.${d}.multi.mbps")"
-      if [[ $(rget "tcp.${d}.single.status" error) != ok || $(rget "tcp.${d}.multi.status" error) != ok ]]; then
-        add_verdict BAD tcp_fail "${label}" "$(rget "tcp.${d}.single.error" "$(rget "tcp.${d}.multi.error" "no data")")"
-        continue
+  VERDICT_SEV=()
+  VERDICT_MSG=()
+  local d w s m b up down lo hi r pay mtu mss
+  for d in down up; do
+    w="$(dir_word "${d}")"
+    if ! has "tcp.${d}.best"; then
+      if (($(rget mtu.up 1500) < 1500 || $(rget mtu.down 1500) < 1500)); then
+        add_verdict BAD "TCP ${w} stalls ($(rget "tcp.${d}.single_err" "$(rget "tcp.${d}.multi_err" "no data")")): full-size packets are dropped by the MTU black hole below. Clamp MSS and it will flow."
+      else
+        add_verdict BAD "TCP ${w} failed ($(rget "tcp.${d}.single_err" "$(rget "tcp.${d}.multi_err" "no data")")). Check the server firewall; heavy loss can also stall TCP."
       fi
-      if cmp_num "${m}" ge 2 && cmp_num "${m}" gt "$(calc "${s} * 2" 2)"; then
-        ratio="$(calc "${m} / (${s} > 0.01 ? ${s} : 0.01)" 1)"
-        if want udp && cmp_num "$(rget "probe.${d}.base_loss" 0)" ge 1; then
-          add_verdict INFO multi_loss "${label}" "${PARALLEL}" "${m}" "${s}"
-        else
-          add_verdict WARN per_flow "${label}" "${PARALLEL}" "${m}" "${s}" "${ratio}"
-          if want udp && cmp_num "$(rget "udp.${d}.max_clean" 0)" ge "$(calc "${s} * 2" 2)"; then
-            add_verdict INFO udp_vs_tcp "${label}" "$(rget "udp.${d}.max_clean" 0)" "${s}"
-          fi
-          if cmp_num "$(rget "tcp.${d}.single.retr_pct")" lt 0.3 && cmp_num "${rtt}" ge 40; then
-            add_verdict INFO window_hint "${rtt}"
-          fi
-        fi
-      fi
-      pct="$(rget "tcp.${d}.single.retr_pct")"
-      if cmp_num "$(rget "tcp.${d}.multi.retr_pct")" gt "${pct}"; then
-        pct="$(rget "tcp.${d}.multi.retr_pct")"
-      fi
-      if cmp_num "${pct}" ge 3; then
-        add_verdict BAD retrans_high "${label}" "${pct}" "$(rget "tcp.${d}.single.retr")/$(rget "tcp.${d}.multi.retr")"
-      elif cmp_num "${pct}" ge 0.5; then
-        add_verdict WARN retrans_high "${label}" "${pct}" "$(rget "tcp.${d}.single.retr")/$(rget "tcp.${d}.multi.retr")"
-      fi
-      if [[ $(rget "tcp.${d}.cc.bbr.status" na) == ok && $(rget "tcp.${d}.cc.cubic.status" na) == ok ]]; then
-        local bb cu
-        bb="$(rget "tcp.${d}.cc.bbr.mbps")"
-        cu="$(rget "tcp.${d}.cc.cubic.mbps")"
-        if cmp_num "${bb}" ge "$(calc "${cu} * 1.5" 2)" && cmp_num "$(calc "${bb} - ${cu}" 2)" ge 2; then
-          add_verdict WARN cc_bbr "${label}" "${bb}" "${cu}"
-        fi
-      fi
-    done
-    local bu bd
-    bu="$(max_of "$(rget tcp.up.multi.mbps)" "$(single_best up)")"
-    bd="$(max_of "$(rget tcp.down.multi.mbps)" "$(single_best down)")"
-    if cmp_num "${bu}" gt 0 && cmp_num "${bd}" gt 0; then
-      if cmp_num "${bu}" ge "$(calc "${bd} * 2" 2)"; then
-        add_verdict WARN asymmetric "$(dir_label up)" "${bu}" "$(dir_label down)" "${bd}" "$(calc "${bu} / ${bd}" 1)"
-      elif cmp_num "${bd}" ge "$(calc "${bu} * 2" 2)"; then
-        add_verdict WARN asymmetric "$(dir_label down)" "${bd}" "$(dir_label up)" "${bu}" "$(calc "${bd} / ${bu}" 1)"
+    fi
+  done
+  up="$(rget tcp.up.best 0)"
+  down="$(rget tcp.down.best 0)"
+  if cmp_num "${up}" gt 0 && cmp_num "${down}" gt 0; then
+    hi="$(max_of "${up}" "${down}")"
+    lo="$(min_of "${up}" "${down}")"
+    r="$(ratio "${hi}" "${lo}")"
+    if cmp_num "${r}" ge 2; then
+      if cmp_num "${down}" gt "${up}"; then
+        add_verdict WARN "Asymmetric path: download $(fmt_mbps "${down}") vs upload $(fmt_mbps "${up}") Mbit/s (x${r}). The two directions are routed or limited differently."
+      else
+        add_verdict WARN "Asymmetric path: upload $(fmt_mbps "${up}") vs download $(fmt_mbps "${down}") Mbit/s (x${r}). The two directions are routed or limited differently."
       fi
     fi
   fi
-  if want udp; then
-    local hole clean min_clean=0 hole_dir="" first_hole=0 l mtu mss ip_len
-    for d in up down; do
-      if [[ $(rget "probe.${d}.state" none) == blackhole ]]; then
-        hole="$(rget "probe.${d}.hole")"
-        clean="$(rget "probe.${d}.clean")"
-        if ((first_hole == 0 || hole < first_hole)); then
-          first_hole="${hole}"
-          min_clean="${clean}"
-          hole_dir="${hole_dir:+${hole_dir}+}$(dir_label "${d}")"
-        else
-          hole_dir="${hole_dir:+${hole_dir}+}$(dir_label "${d}")"
-        fi
+  for d in down up; do
+    w="$(dir_word "${d}")"
+    s="$(rget "tcp.${d}.single" 0)"
+    m="$(rget "tcp.${d}.multi" 0)"
+    if cmp_num "${s}" gt 0 && cmp_num "$(ratio "${m}" "${s}")" ge 2 && cmp_num "$(calc "${m} - ${s}" 1)" ge 5; then
+      if cmp_num "$(rget "udp.${d}.lowloss" 0)" ge 0.5; then
+        add_verdict WARN "Each TCP flow is limited by packet loss on ${w} (1 stream $(fmt_mbps "${s}") vs ${PAR} streams $(fmt_mbps "${m}") Mbit/s, UDP loss $(calc "$(rget "udp.${d}.lowloss" 0)" 1)%). Fix the loss first; BBR helps meanwhile."
+      else
+        add_verdict WARN "Per-flow shaping on ${w}: one TCP flow gets $(fmt_mbps "${s}") Mbit/s but ${PAR} flows get $(fmt_mbps "${m}") (x$(ratio "${m}" "${s}")). Use several parallel connections or a UDP transport."
       fi
-      l="$(rget "probe.${d}.base_loss" -1)"
-      if cmp_num "${l}" ge 1; then
-        local sev=WARN
-        if cmp_num "${l}" ge 5; then sev=BAD; fi
-        add_verdict "${sev}" loss_low "${l}" "$(dir_label "${d}")" "${PROBE_RATE}"
-      fi
-    done
-    if ((first_hole)); then
-      ip_len=$((min_clean + 28))
-      mtu=$((ip_len / 10 * 10))
-      if ((mtu < 1280)); then mtu=1280; fi
-      mss=$((ip_len - 40))
-      add_verdict BAD mtu_hole "${hole_dir}" "${min_clean}" "${first_hole}" "${ip_len}" "${mtu}" "${mss}"
     fi
-    if [[ -n $(rget udp.up.max_clean "") ]]; then
-      cu="$(rget udp.up.max_clean 0)"
-      cd_="$(rget udp.down.max_clean 0)"
-      none_word="none"
-      cmp_num "${cu}" le 0 && cu="${none_word}"
-      cmp_num "${cd_}" le 0 && cd_="${none_word}"
-      add_verdict INFO udp_ceiling "${cu}" "${cd_}"
+  done
+  for d in up down; do
+    w="$(dir_word "${d}")"
+    mtu="$(rget "mtu.${d}" "")"
+    [[ -n ${mtu} ]] || continue
+    if ((mtu > 0 && mtu < 1500)); then
+      pay="$(rget "mtu.${d}.payload" 0)"
+      mss=$((mtu - 40))
+      add_verdict BAD "MTU black hole on ${w}: packets bigger than ${mtu} B are silently dropped (UDP payload ${pay} B passes, $((pay + 1)) B does not). Set the tunnel MTU to $((mtu - 80)) and clamp TCP MSS to ${mss}."
+    elif ((mtu == 0)); then
+      add_verdict WARN "Could not measure the ${w} path MTU (even small UDP packets are lost)."
+    fi
+  done
+  for d in down up; do
+    w="$(dir_word "${d}")"
+    if has "udp.${d}.lowloss"; then
+      r="$(rget "udp.${d}.lowloss")"
+      if cmp_num "${r}" ge 5; then
+        add_verdict BAD "Heavy packet loss on ${w}: $(calc "${r}" 1)% even at 10 Mbit/s."
+      elif cmp_num "${r}" ge 1; then
+        add_verdict WARN "Packet loss on ${w}: $(calc "${r}" 1)% even at 10 Mbit/s (bad link or policing)."
+      fi
+    fi
+    if has "udp.${d}.fail_rate" && udp_throttled "${d}"; then
+      add_verdict WARN "UDP is throttled on ${w}: clean only up to $(rget "udp.${d}.ceiling") Mbit/s ($(calc "$(rget "udp.${d}.fail_loss")" 0)% loss at $(rget "udp.${d}.fail_rate")) while TCP reaches $(fmt_mbps "$(rget "tcp.${d}.best")"). Prefer TCP or WebSocket transports."
+    fi
+  done
+  for d in down up; do
+    w="$(dir_word "${d}")"
+    if [[ $(rget "port.${d}.tcp_shaped" 0) == 1 ]]; then
+      local a b
+      a="$(rget "port.${d}.tcp.${T_COMMON}" 0)"
+      b="$(rget "port.${d}.tcp.${T_HIGH}" 0)"
+      if cmp_num "${a}" gt "${b}"; then
+        add_verdict WARN "Port-based shaping on ${w}: port ${T_COMMON} gets $(fmt_mbps "${a}") Mbit/s but port ${T_HIGH} only $(fmt_mbps "${b}"). Run your tunnel on ${T_COMMON}."
+      else
+        add_verdict WARN "Port-based shaping on ${w}: port ${T_HIGH} gets $(fmt_mbps "${b}") Mbit/s but port ${T_COMMON} only $(fmt_mbps "${a}"). The common port is throttled; use a high port."
+      fi
+    fi
+    if [[ $(rget "port.${d}.udp_shaped" 0) == 1 ]]; then
+      add_verdict WARN "UDP on ${w} is treated differently per port: loss $(calc "$(rget "port.${d}.udp.${T_COMMON}")" 1)% on ${T_COMMON} vs $(calc "$(rget "port.${d}.udp.${T_HIGH}")" 1)% on ${T_HIGH}."
+    fi
+  done
+  if [[ $(rget ws.ok 0) == 1 ]]; then
+    local wsd raw rr cpu
+    wsd="$(rget ws.down 0)"
+    raw="$(rget tcp.down.single 0)"
+    rr="$(ratio "${wsd}" "${raw}")"
+    cpu="$(rget ws.down.cpu 0)"
+    if cmp_num "${rr}" ge 1.25 && cmp_num "$(rget udp.down.lowloss 0)" lt 0.5; then
+      add_verdict WARN "WebSocket is faster than raw TCP ($(fmt_mbps "${wsd}") vs $(fmt_mbps "${raw}") Mbit/s): plain TCP looks shaped, web-like traffic is not. A WS or CDN transport is worth it."
+    elif cmp_num "${rr}" le 0.6; then
+      if ((cpu >= 85)); then
+        add_verdict WARN "WebSocket is slow ($(fmt_mbps "${wsd}") vs $(fmt_mbps "${raw}") Mbit/s) and the tunnel uses ${cpu}% CPU: it is CPU-bound."
+      else
+        add_verdict WARN "WebSocket is slow ($(fmt_mbps "${wsd}") vs $(fmt_mbps "${raw}") Mbit/s) with low CPU (${cpu}%): WS/HTTP traffic on this port looks shaped."
+      fi
     fi
   fi
-  if want ws && [[ -n $(rget ws.status "") ]]; then
-    if [[ $(rget ws.status error) != ok ]]; then
-      add_verdict WARN ws_fail "$(rget ws.error unknown)" "${WS_PORT}"
-    else
-      local w raw cpu
-      for d in down up; do
-        [[ $(rget "ws.${d}.status" error) == ok ]] || continue
-        label="$(dir_label "${d}")"
-        w="$(rget "ws.${d}.mbps")"
-        raw="$(single_best "${d}")"
-        cpu="$(rget "ws.${d}.cpu")"
-        if ! cmp_num "${raw}" gt 0; then
-          continue
-        fi
-        if cmp_num "${w}" ge "$(calc "${raw} * 1.25" 2)" && cmp_num "$(calc "${w} - ${raw}" 2)" ge 2; then
-          add_verdict WARN ws_faster "${label}" "${w}" "${raw}"
-        elif cmp_num "${w}" le "$(calc "${raw} * 0.5" 2)"; then
-          if cmp_num "${cpu}" ge 85; then
-            add_verdict WARN ws_slow_cpu "${label}" "${w}" "${raw}" "${cpu}"
-          else
-            add_verdict WARN ws_slow_shape "${label}" "${w}" "${raw}" "${cpu}"
-          fi
-        else
-          add_verdict INFO ws_ok "${label}" "${w}" "${raw}"
-        fi
-      done
-    fi
-  fi
-  if want bloat; then
-    local idle loaded delta
-    idle="$(rget ping.avg 0)"
-    for d in up down; do
-      [[ $(rget "bloat.${d}.status" na) == ok ]] || continue
-      loaded="$(rget "bloat.${d}.avg")"
-      delta="$(rget "bloat.${d}.delta")"
-      if cmp_num "${delta}" ge 50 || { cmp_num "${delta}" ge 25 && cmp_num "${loaded}" ge "$(calc "${idle} * 3" 2)"; }; then
-        add_verdict BAD bloat "$(dir_label "${d}")" "${idle}" "${loaded}" "${delta}"
-      elif cmp_num "${delta}" ge 25; then
-        add_verdict WARN bloat "$(dir_label "${d}")" "${idle}" "${loaded}" "${delta}"
+  for d in up down; do
+    w="$(dir_word "${d}")"
+    if has "bloat.${d}.inc"; then
+      r="$(rget "bloat.${d}.inc")"
+      if cmp_num "${r}" ge 100; then
+        add_verdict BAD "Severe bufferbloat under ${w} load: ping $(calc "$(rget lat.avg)" 1) -> $(calc "$(rget "bloat.${d}.loaded")" 1) ms (+${r}). Use fq_codel/cake or shape slightly below line rate."
+      elif cmp_num "${r}" ge 30; then
+        add_verdict WARN "Bufferbloat under ${w} load: ping $(calc "$(rget lat.avg)" 1) -> $(calc "$(rget "bloat.${d}.loaded")" 1) ms (+${r}). Use fq_codel/cake or shape slightly below line rate."
       fi
-    done
+    fi
+  done
+  if has cc.bbr && has cc.cubic && cmp_num "$(rget cc.cubic 0)" gt 0 && cmp_num "$(ratio "$(rget cc.bbr)" "$(rget cc.cubic)")" ge 1.3; then
+    add_verdict INFO "BBR beats CUBIC on upload ($(fmt_mbps "$(rget cc.bbr)") vs $(fmt_mbps "$(rget cc.cubic)") Mbit/s): enable it with sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr"
   fi
   local i bad=0
   for i in "${!VERDICT_SEV[@]}"; do
-    if [[ ${VERDICT_SEV[${i}]} == BAD || ${VERDICT_SEV[${i}]} == WARN ]]; then
+    if [[ ${VERDICT_SEV[${i}]} == WARN || ${VERDICT_SEV[${i}]} == BAD ]]; then
       bad=1
     fi
   done
   if ((!bad)); then
-    add_verdict OK healthy
+    add_verdict OK "No problems found: the path looks healthy."
   fi
 }
 
-paint() {
-  local color="$1" text="$2" width="${3:-0}"
-  printf '%s%*s%s' "${color}" "${width}" "${text}" "${C_RESET}"
+letter() {
+  awk -v s="$1" 'BEGIN { if (s >= 90) print "A"; else if (s >= 75) print "B"; else if (s >= 60) print "C"; else if (s >= 45) print "D"; else print "F" }'
 }
 
-loss_color() {
-  if cmp_num "$1" lt 1; then
-    printf '%s' "${C_GREEN}"
-  elif cmp_num "$1" lt 5; then
-    printf '%s' "${C_YELLOW}"
-  else
-    printf '%s' "${C_RED}"
-  fi
-}
-
-cell_mbps() {
-  local key="$1" w="${2:-10}"
-  if [[ $(rget "${key}.status" none) == ok ]]; then
-    paint "" "$(rget "${key}.mbps")" "${w}"
-  elif [[ $(rget "${key}.status" none) == na ]]; then
-    paint "${C_DIM}" "n/a" "${w}"
-  elif [[ $(rget "${key}.status" none) == error ]]; then
-    paint "${C_RED}" "FAIL" "${w}"
-  else
-    paint "${C_DIM}" "-" "${w}"
-  fi
-}
-
-cell_retr() {
-  local key="$1" w="${2:-10}"
-  if [[ $(rget "${key}.status" none) == ok ]]; then
-    paint "" "$(rget "${key}.retr")" "${w}"
-  else
-    paint "${C_DIM}" "-" "${w}"
-  fi
-}
-
-cell_loss() {
-  local key="$1" w="${2:-9}" st
-  st="$(rget "${key}.status" none)"
-  if [[ ${st} == ok ]]; then
-    paint "$(loss_color "$(rget "${key}.loss")")" "$(rget "${key}.loss")%" "${w}"
-  else
-    paint "${C_DIM}" "-" "${w}"
-  fi
-}
-
-rule() {
-  printf '%s%s%s\n' "${C_DIM}" "------------------------------------------------------------------------" "${C_RESET}"
-}
-
-heading() {
-  printf '\n%s%s%s\n' "${C_BOLD}${C_CYAN}" "$1" "${C_RESET}"
-}
-
-print_summary() {
-  printf '\n%s%s %s%s  target %s  %s\n' "${C_BOLD}" "${PROG}" "${VERSION}" "${C_RESET}" "${TARGET}" "$(date '+%Y-%m-%d %H:%M:%S %z')"
-  rule
-  if [[ $(rget ping.status na) == ok ]]; then
-    printf 'Latency   min/avg/max %s/%s/%s ms   jitter %s ms   loss %s%%\n' "$(rget ping.min)" "$(rget ping.avg)" "$(rget ping.max)" "$(rget ping.jitter)" "$(rget ping.loss)"
-  else
-    printf 'Latency   n/a (ICMP blocked or ping failed)\n'
-  fi
-  if want tcp; then
-    heading "TCP throughput (Mbit/s)"
-    printf '  %-20s %10s %10s %10s %10s\n' "test" "upload" "download" "retr up" "retr down"
-    local row name
-    for row in "single:1 stream" "multi:${PARALLEL} streams"; do
-      name="${row#*:}"
-      printf '  %-20s ' "${name}"
-      cell_mbps "tcp.up.${row%%:*}" 10
-      printf ' '
-      cell_mbps "tcp.down.${row%%:*}" 10
-      printf ' '
-      cell_retr "tcp.up.${row%%:*}" 10
-      printf ' '
-      cell_retr "tcp.down.${row%%:*}" 10
-      printf '\n'
-    done
-    local cc
-    IFS=, read -ra _ccs <<<"${CC_LIST}"
-    for cc in "${_ccs[@]}"; do
-      printf '  %-20s ' "${cc} (1 stream)"
-      cell_mbps "tcp.up.cc.${cc}" 10
-      printf ' '
-      cell_mbps "tcp.down.cc.${cc}" 10
-      printf ' '
-      cell_retr "tcp.up.cc.${cc}" 10
-      printf ' '
-      cell_retr "tcp.down.cc.${cc}" 10
-      printf '\n'
-    done
-  fi
-  if want udp; then
-    heading "UDP rate ladder (payload ${UDP_LEN} B)"
-    printf '  %-8s %10s %9s %9s   %10s %9s %9s\n' "target" "up recv" "loss" "jitter" "down recv" "loss" "jitter"
-    local rate
-    local -a rates=()
-    IFS=, read -ra _rates <<<"${UDP_RATES}"
-    while IFS= read -r rate; do
-      rates+=("${rate}")
-    done < <(printf '%s\n' "${_rates[@]}" | sort -n -u)
-    for rate in "${rates[@]}"; do
-      printf '  %-8s ' "${rate}M"
-      cell_mbps "udp.up.${rate}" 10
-      printf ' '
-      cell_loss "udp.up.${rate}" 9
-      printf ' '
-      if [[ $(rget "udp.up.${rate}.status" none) == ok ]]; then paint "" "$(rget "udp.up.${rate}.jitter")ms" 9; else paint "${C_DIM}" "-" 9; fi
-      printf '   '
-      cell_mbps "udp.down.${rate}" 10
-      printf ' '
-      cell_loss "udp.down.${rate}" 9
-      printf ' '
-      if [[ $(rget "udp.down.${rate}.status" none) == ok ]]; then paint "" "$(rget "udp.down.${rate}.jitter")ms" 9; else paint "${C_DIM}" "-" 9; fi
-      printf '\n'
-    done
-    local cu cd_
-    cu="$(rget udp.up.max_clean 0) Mbit/s"
-    cd_="$(rget udp.down.max_clean 0) Mbit/s"
-    cmp_num "$(rget udp.up.max_clean 0)" le 0 && cu="none"
-    cmp_num "$(rget udp.down.max_clean 0)" le 0 && cd_="none"
-    printf '  max rate with loss < 1%%:  up %s%s%s   down %s%s%s\n' "${C_BOLD}" "${cu}" "${C_RESET}" "${C_BOLD}" "${cd_}" "${C_RESET}"
-    heading "UDP packet-size probe (loss at ${PROBE_RATE} Mbit/s)"
-    printf '  %-12s %10s %10s\n' "payload B" "upload" "download"
-    local s
-    IFS=, read -ra _raw_sizes <<<"${UDP_SIZES}"
-    while IFS= read -r s; do
-      printf '  %-12s ' "${s}"
-      cell_loss "probe.up.${s}" 10
-      printf ' '
-      cell_loss "probe.down.${s}" 10
-      printf '\n'
-    done < <(printf '%s\n' "${_raw_sizes[@]}" | sort -n -u)
-    for s in up down; do
-      case "$(rget "probe.${s}.state" none)" in
-        blackhole) printf '  %s: largest clean %s B, first dropped %s B  %s<- black hole%s\n' "${s}" "$(rget "probe.${s}.clean")" "$(rget "probe.${s}.hole")" "${C_RED}" "${C_RESET}" ;;
-        clean) printf '  %s: all tested sizes clean (largest %s B)\n' "${s}" "$(rget "probe.${s}.clean")" ;;
-        inconclusive) printf '  %s: inconclusive, heavy loss even at the smallest size\n' "${s}" ;;
-      esac
-    done
-  fi
-  if want ws && [[ -n $(rget ws.status "") ]]; then
-    heading "WebSocket vs raw TCP (1 stream, Mbit/s)"
-    printf '  %-20s %10s %10s\n' "test" "upload" "download"
-    printf '  %-20s ' "raw TCP"
-    cell_mbps "tcp.up.single" 10
-    printf ' '
-    cell_mbps "tcp.down.single" 10
-    printf '\n'
-    printf '  %-20s ' "wstunnel (WS)"
-    cell_mbps "ws.up" 10
-    printf ' '
-    cell_mbps "ws.down" 10
-    printf '\n'
-    printf '  %-20s %10s %10s\n' "wstunnel client CPU" "$(rget ws.up.cpu -)%" "$(rget ws.down.cpu -)%"
-  fi
-  if want bloat && [[ $(rget bloat.up.status na) != na || $(rget bloat.down.status na) != na ]]; then
-    heading "Bufferbloat (ping latency under load)"
-    printf '  %-12s %10s %10s %10s %10s\n' "load" "idle ms" "loaded ms" "max ms" "increase"
-    local dd
-    for dd in up down; do
-      if [[ $(rget "bloat.${dd}.status" na) == ok ]]; then
-        printf '  %-12s %10s %10s %10s ' "${dd}load" "$(rget ping.avg)" "$(rget "bloat.${dd}.avg")" "$(rget "bloat.${dd}.max")"
-        local col="${C_GREEN}"
-        if cmp_num "$(rget "bloat.${dd}.delta")" ge 50; then col="${C_RED}"; elif cmp_num "$(rget "bloat.${dd}.delta")" ge 25; then col="${C_YELLOW}"; fi
-        paint "${col}" "$(signed "$(rget "bloat.${dd}.delta")")" 10
-        printf '\n'
-      fi
-    done
-  fi
-  heading "Verdict"
-  local i tag col
-  for i in "${!VERDICT_SEV[@]}"; do
-    case "${VERDICT_SEV[${i}]}" in
-      BAD)
-        tag="[BAD] "
-        col="${C_RED}"
-        ;;
-      WARN)
-        tag="[WARN]"
-        col="${C_YELLOW}"
-        ;;
-      OK)
-        tag="[ OK ]"
-        col="${C_GREEN}"
-        ;;
-      *)
-        tag="[INFO]"
-        col="${C_CYAN}"
-        ;;
-    esac
-    if ((WRAP_WIDTH > 20)); then
-      local wrapped first=1 wl
-      wrapped="$(printf '%s' "${VERDICT_MSG[${i}]}" | fold -s -w "$((WRAP_WIDTH - 8))")"
-      while IFS= read -r wl; do
-        if ((first)); then
-          printf ' %s%s%s %s\n' "${col}" "${tag}" "${C_RESET}" "${wl}"
-          first=0
-        else
-          printf '        %s\n' "${wl}"
-        fi
-      done <<<"${wrapped}"
-    else
-      printf ' %s%s%s %s\n' "${col}" "${tag}" "${C_RESET}" "${VERDICT_MSG[${i}]}"
+compute_grades() {
+  local rtt jit loss bloat dl cv mtu up down
+  rtt="$(rget lat.avg 999)"
+  jit="$(rget lat.jitter 99)"
+  loss="$(max_of "$(rget lat.loss 0)" "$(max_of "$(rget udp.down.lowloss 0)" "$(rget udp.up.lowloss 0)")")"
+  bloat="$(max_of "$(rget bloat.down.inc 0)" "$(rget bloat.up.inc 0)")"
+  local g
+  g="$(awk -v r="${rtt}" -v j="${jit}" -v l="${loss}" -v b="${bloat}" -v ok="$(rget lat.ok 0)" 'BEGIN {
+    if (!ok) { print 0; exit }
+    s = 100
+    if (r >= 150) s -= 40; else if (r >= 100) s -= 25; else if (r >= 60) s -= 12; else if (r >= 30) s -= 5
+    if (j >= 20) s -= 35; else if (j >= 10) s -= 22; else if (j >= 5) s -= 12; else if (j >= 2) s -= 4
+    if (l >= 3) s -= 50; else if (l >= 1) s -= 30; else if (l >= 0.3) s -= 15; else if (l > 0) s -= 5
+    if (b >= 100) s -= 35; else if (b >= 60) s -= 22; else if (b >= 30) s -= 12; else if (b >= 10) s -= 4
+    if (s < 0) s = 0
+    print s }')"
+  rset grade.gaming "$(letter "${g}")"
+  rset grade.gaming_score "${g}"
+  dl="$(rget tcp.down.best 0)"
+  cv="$(rget tcp.down.cv 1)"
+  g="$(awk -v d="${dl}" -v c="${cv}" -v b="$(rget bloat.down.inc 0)" -v l="$(rget udp.down.lowloss 0)" 'BEGIN {
+    s = 100
+    if (d < 3) s -= 70; else if (d < 8) s -= 45; else if (d < 15) s -= 28; else if (d < 25) s -= 15; else if (d < 50) s -= 5
+    if (c >= 0.5) s -= 30; else if (c >= 0.3) s -= 18; else if (c >= 0.15) s -= 8
+    if (b >= 100) s -= 10
+    if (l >= 3) s -= 10
+    if (s < 0) s = 0
+    print s }')"
+  rset grade.streaming "$(letter "${g}")"
+  rset grade.streaming_score "${g}"
+  mtu="$(min_of "$(rget mtu.up 1500)" "$(rget mtu.down 1500)")"
+  up="$(rget tcp.up.best 0)"
+  down="$(rget tcp.down.best 0)"
+  local shaped=0 pf=0 udpt=0
+  if [[ $(rget port.shaped 0) == 1 ]]; then shaped=1; fi
+  local d
+  for d in up down; do
+    if cmp_num "$(rget "tcp.${d}.single" 0)" gt 0 && cmp_num "$(ratio "$(rget "tcp.${d}.multi" 0)" "$(rget "tcp.${d}.single" 0)")" ge 2; then
+      pf=1
+    fi
+    if has "udp.${d}.fail_rate" && udp_throttled "${d}"; then
+      udpt=1
     fi
   done
-  rule
+  g="$(awk -v m="${mtu}" -v u="${up}" -v d="${down}" -v sh="${shaped}" -v pf="${pf}" -v ut="${udpt}" -v l="${loss}" 'BEGIN {
+    s = 100
+    if (m == 0) s -= 30; else if (m < 1400) s -= 25; else if (m < 1500) s -= 12
+    t = (u < d) ? u : d
+    if (t < 2) s -= 50; else if (t < 5) s -= 35; else if (t < 10) s -= 22; else if (t < 20) s -= 12; else if (t < 50) s -= 4
+    if (sh) s -= 15
+    if (pf) s -= 12
+    if (ut) s -= 12
+    if (l >= 3) s -= 20; else if (l >= 1) s -= 10
+    if (s < 0) s = 0
+    print s }')"
+  rset grade.vpn "$(letter "${g}")"
+  rset grade.vpn_score "${g}"
+}
+
+compute_transport() {
+  local mtu udp_ok=1 d best="" why="" tip=""
+  mtu="$(min_of "$(rget mtu.up 1500)" "$(rget mtu.down 1500)")"
+  if ((mtu == 0)); then
+    mtu=1500
+  fi
+  for d in up down; do
+    if ! has "udp.${d}.ceiling" || [[ $(rget "udp.${d}.ceiling" 0) == 0 ]]; then
+      udp_ok=0
+    fi
+    if has "udp.${d}.fail_rate" && udp_throttled "${d}"; then
+      udp_ok=0
+    fi
+    if cmp_num "$(rget "udp.${d}.lowloss" 0)" ge 1; then
+      udp_ok=0
+    fi
+    if [[ $(rget "port.${d}.udp_shaped" 0) == 1 ]]; then
+      udp_ok=0
+    fi
+  done
+  if skipped udp; then
+    udp_ok=0
+  fi
+  local ws_better=0 rr
+  if [[ $(rget ws.ok 0) == 1 ]]; then
+    rr="$(ratio "$(rget ws.down 0)" "$(rget tcp.down.single 0)")"
+    if cmp_num "${rr}" ge 1.25 && cmp_num "$(rget udp.down.lowloss 0)" lt 0.5; then
+      ws_better=1
+    fi
+  fi
+  local common_better=0 high_better=0
+  for d in down up; do
+    if [[ $(rget "port.${d}.tcp_shaped" 0) == 1 ]]; then
+      if cmp_num "$(rget "port.${d}.tcp.${T_COMMON}" 0)" gt "$(rget "port.${d}.tcp.${T_HIGH}" 0)"; then
+        common_better=1
+      else
+        high_better=1
+      fi
+    fi
+  done
+  if ((udp_ok)); then
+    best="UDP: WireGuard / Hysteria2"
+    why="UDP is clean and not throttled on this path"
+  elif ((ws_better)); then
+    best="WebSocket: VLESS/VMess + WS (CDN-friendly) or wstunnel"
+    why="raw TCP is shaped but WebSocket is not"
+  elif ((common_better)); then
+    best="TCP + TLS on port ${T_COMMON}: VLESS/Trojan (Reality)"
+    why="port ${T_COMMON} is faster than high ports"
+  else
+    best="TCP + TLS: VLESS/Trojan (Reality) on 443"
+    why="UDP is unreliable or throttled here"
+    if ((high_better)); then
+      best="TCP + TLS on a high port: VLESS/Trojan (Reality)"
+      why="the common port is throttled"
+    fi
+  fi
+  for d in up down; do
+    if cmp_num "$(rget "tcp.${d}.single" 0)" gt 0 && cmp_num "$(ratio "$(rget "tcp.${d}.multi" 0)" "$(rget "tcp.${d}.single" 0)")" ge 2; then
+      tip="one flow is limited: use multiple connections (no single-stream mux)"
+    fi
+  done
+  rset transport.best "${best}"
+  rset transport.why "${why}"
+  rset transport.extra "${tip}"
+  rset transport.path_mtu "${mtu}"
+  rset transport.wg_mtu "$((mtu - 80))"
+  if ((mtu < 1500)); then
+    rset transport.mss "iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $((mtu - 40))"
+  else
+    rset transport.mss "iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
+  fi
+}
+
+grade_col() {
+  case "$1" in
+    A | B) printf '%s' "${C_GREEN}" ;;
+    C) printf '%s' "${C_YELLOW}" ;;
+    *) printf '%s' "${C_RED}" ;;
+  esac
+}
+
+rline() {
+  printf ' %s%-12s%s %s\n' "${C_DIM}" "$1" "${C_RESET}" "$2"
+}
+
+print_report() {
+  local rule
+  rule="$(printf '%*s' 64 '' | tr ' ' '-')"
+  [[ ${G_DOT} == "·" ]] && rule="${rule//-/─}"
+  say ""
+  say " ${C_BOLD}Report${C_RESET} ${C_DIM}${rule:0:57}${C_RESET}"
+  rline "Server" "${T_HOST} ${G_DOT} ${PROFILE} profile ${G_DOT} $(rget meta.seconds) s ${G_DOT} $(rget meta.time)"
+  if [[ $(rget lat.ok 0) == 1 ]]; then
+    rline "Latency" "$(calc "$(rget lat.avg)" 1) ms ${G_DOT} jitter $(calc "$(rget lat.jitter)" 1) ms ${G_DOT} loss $(rget lat.loss)%"
+  else
+    rline "Latency" "no reply"
+  fi
+  rline "TCP" "down ${C_BOLD}$(fmt_mbps "$(rget tcp.down.best 0)")${C_RESET} ${G_DOT} up ${C_BOLD}$(fmt_mbps "$(rget tcp.up.best 0)")${C_RESET} Mbit/s  ${C_DIM}(1 stream $(fmt_mbps "$(rget tcp.down.single 0)") / $(fmt_mbps "$(rget tcp.up.single 0)"))${C_RESET}"
+  if has udp.down.ceiling; then
+    rline "UDP clean" "down $(rget udp.down.ceiling) ${G_DOT} up $(rget udp.up.ceiling) Mbit/s  ${C_DIM}(loss < 2%, tested up to $(rget udp.down.top_tested))${C_RESET}"
+  fi
+  if has mtu.down; then
+    rline "Path MTU" "down $(mtu_word "$(rget mtu.down)") ${G_DOT} up $(mtu_word "$(rget mtu.up)")"
+  fi
+  if has port.shaped; then
+    local pt
+    pt="TCP ${T_COMMON}: $(fmt_mbps "$(rget "port.down.tcp.${T_COMMON}" 0)") ${G_DOT} ${T_HIGH}: $(fmt_mbps "$(rget "port.down.tcp.${T_HIGH}" 0)") Mbit/s"
+    if has "port.down.udp.${T_COMMON}"; then
+      pt+=" ${G_DOT} UDP loss $(calc "$(rget "port.down.udp.${T_COMMON}")" 1)% / $(calc "$(rget "port.down.udp.${T_HIGH}")" 1)%"
+    fi
+    rline "Ports" "${pt}"
+  fi
+  if [[ $(rget ws.ok 0) == 1 ]]; then
+    rline "WebSocket" "$(fmt_mbps "$(rget ws.down)") vs $(fmt_mbps "$(rget tcp.down.single 0)") Mbit/s raw ${G_DOT} CPU $(rget ws.down.cpu 0)%"
+  fi
+  if has bloat.down.inc || has bloat.up.inc; then
+    rline "Bufferbloat" "down +$(rget bloat.down.inc -) ${G_DOT} up +$(rget bloat.up.inc -) ms under load"
+  fi
+  if has cc.bbr; then
+    rline "BBR/CUBIC" "$(fmt_mbps "$(rget cc.bbr 0)") / $(fmt_mbps "$(rget cc.cubic 0)") Mbit/s upload"
+  fi
+  say ""
+  local gg gs gv
+  gg="$(rget grade.gaming F)"
+  gs="$(rget grade.streaming F)"
+  gv="$(rget grade.vpn F)"
+  rline "Grades" "Gaming $(grade_col "${gg}")${C_BOLD}${gg}${C_RESET}   Streaming $(grade_col "${gs}")${C_BOLD}${gs}${C_RESET}   VPN tunnel $(grade_col "${gv}")${C_BOLD}${gv}${C_RESET}"
+  say ""
+  rline "Best" "${C_BOLD}$(rget transport.best)${C_RESET}"
+  rline "" "${C_DIM}$(rget transport.why)${C_RESET}"
+  if [[ -n $(rget transport.extra) ]]; then
+    rline "" "$(rget transport.extra)"
+  fi
+  rline "MTU" "path $(rget transport.path_mtu) ${G_DOT} WireGuard MTU $(rget transport.wg_mtu)"
+  rline "MSS clamp" "$(rget transport.mss)"
+  say ""
+  say " ${C_BOLD}Verdicts${C_RESET}"
+  local i sev g col
+  for i in "${!VERDICT_SEV[@]}"; do
+    sev="${VERDICT_SEV[${i}]}"
+    case "${sev}" in
+      OK) g="${G_OK}" col="${C_GREEN}" ;;
+      INFO) g="${G_DOT}" col="${C_CYAN}" ;;
+      WARN) g="${G_WARN}" col="${C_YELLOW}" ;;
+      *) g="${G_BAD}" col="${C_RED}" ;;
+    esac
+    printf '  %s%s%s %s\n' "${col}" "${g}" "${C_RESET}" "${VERDICT_MSG[${i}]}" | fold -s -w "$((COLS > 110 ? 108 : COLS - 2))" | sed '2,$s/^/    /'
+  done
 }
 
 write_json() {
-  local out="$1" results verdicts k
-  results="$(
-    for k in "${!R[@]}"; do
-      printf '%s\t%s\n' "${k}" "${R[${k}]}"
-    done | jq -Rn 'reduce (inputs | split("\t")) as $kv ({}; setpath(($kv[0] | split(".")); (($kv[1] | tonumber?) // $kv[1])))'
-  )"
-  verdicts="$(
-    local i
+  local out="$1" i
+  {
+    for i in "${!R[@]}"; do
+      printf '%s\t%s\n' "${i}" "${R[${i}]}"
+    done
+  } | jq -Rn '[inputs | split("\t") | {key: .[0], value: (.[1] | (tonumber? // .))}] | from_entries' >"${WORK}/r.json"
+  {
     for i in "${!VERDICT_SEV[@]}"; do
-      printf '%s\t%s\t%s\n' "${VERDICT_SEV[${i}]}" "${VERDICT_KEY[${i}]}" "${VERDICT_MSG[${i}]}"
-    done | jq -Rn '[inputs | split("\t") | {severity: .[0], key: .[1], message: .[2]}]'
-  )"
-  jq -n \
-    --arg tool "${PROG}" --arg version "${VERSION}" --arg target "${TARGET}" \
-    --arg time "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
-    --argjson port "${PORT}" --argjson ws_port "${WS_PORT}" --argjson duration "${DURATION}" \
-    --argjson parallel "${PARALLEL}" --arg only "${ONLY}" --arg rates "${UDP_RATES}" --arg sizes "${UDP_SIZES}" \
-    --argjson results "${results}" --argjson verdicts "${verdicts}" \
-    '{tool: $tool, version: $version, target: $target, timestamp: $time,
-      params: {port: $port, ws_port: $ws_port, duration: $duration, parallel: $parallel, only: $only, udp_rates: $rates, udp_sizes: $sizes},
-      results: $results, verdicts: $verdicts}' >"${out}"
-  log "JSON report written to ${out}"
+      printf '%s\t%s\n' "${VERDICT_SEV[${i}]}" "${VERDICT_MSG[${i}]}"
+    done
+  } | jq -Rn '[inputs | split("\t") | {severity: .[0], message: .[1]}]' >"${WORK}/v.json"
+  jq -n --arg tool "${PROG}" --arg version "${VERSION}" --arg target "${T_HOST}" --arg profile "${PROFILE}" \
+    --argjson ports "{\"main\": ${T_MAIN}, \"common\": ${T_COMMON}, \"high\": ${T_HIGH}, \"ws\": ${T_WS}}" \
+    --slurpfile r "${WORK}/r.json" --slurpfile v "${WORK}/v.json" \
+    '{tool: $tool, version: $version, target: $target, profile: $profile, ports: $ports,
+      grades: {gaming: $r[0]["grade.gaming"], streaming: $r[0]["grade.streaming"], vpn: $r[0]["grade.vpn"]},
+      results: $r[0], verdicts: $v[0]}' >"${out}"
 }
 
-preflight() {
-  log "checking server ${TARGET}:${PORT}"
-  local saved="${IPERF_RETRIES}"
-  IPERF_RETRIES=8
-  if ! iperf_run "${WORK}/pre.json" 1 -t 1; then
-    IPERF_RETRIES="${saved}"
-    die "cannot reach the iperf3 server at ${TARGET}:${PORT} (${IPERF_ERR}). Start it with 'bwtest.sh server', open the port (TCP+UDP) in the firewall, or use --ssh user@host"
-  fi
-  IPERF_RETRIES="${saved}"
+compare_reports() {
+  local prev="$1" k label cur old
+  say ""
+  say " ${C_BOLD}Compared with${C_RESET} ${C_DIM}${prev}${C_RESET}"
+  local keys=(
+    "lat.avg|Latency ms|low"
+    "lat.jitter|Jitter ms|low"
+    "tcp.down.best|TCP down|high"
+    "tcp.up.best|TCP up|high"
+    "udp.down.ceiling|UDP down|high"
+    "udp.up.ceiling|UDP up|high"
+    "mtu.down|MTU down|high"
+    "mtu.up|MTU up|high"
+    "bloat.down.inc|Bloat down|low"
+    "bloat.up.inc|Bloat up|low"
+  )
+  local e better delta col
+  for e in "${keys[@]}"; do
+    IFS='|' read -r k label better <<<"${e}"
+    has "${k}" || continue
+    cur="$(rget "${k}")"
+    old="$(jq -r --arg k "${k}" '.results[$k] // empty' "${prev}" 2>/dev/null || true)"
+    [[ -n ${old} ]] || continue
+    delta="$(calc "${cur} - ${old}" 1)"
+    col="${C_DIM}"
+    if cmp_num "${delta}" gt 0; then
+      if [[ ${better} == high ]]; then col="${C_GREEN}"; else col="${C_RED}"; fi
+      delta="+${delta}"
+    elif cmp_num "${delta}" lt 0; then
+      if [[ ${better} == high ]]; then col="${C_RED}"; else col="${C_GREEN}"; fi
+    fi
+    printf '  %-12s %8s  %s%s (was %s)%s\n' "${label}" "$(short_num "${cur}")" "${col}" "$(short_num "${delta}")" "$(short_num "${old}")" "${C_RESET}"
+  done
+  local gk
+  for gk in gaming streaming vpn; do
+    old="$(jq -r --arg k "${gk}" '.grades[$k] // empty' "${prev}" 2>/dev/null || true)"
+    [[ -n ${old} ]] || continue
+    printf '  %-12s %8s  %s(was %s)%s\n' "${gk^}" "$(rget "grade.${gk}")" "${C_DIM}" "${old}" "${C_RESET}"
+  done
 }
+
+short_num() {
+  awk -v v="$1" 'BEGIN { s = sprintf("%.1f", v); sub(/\.0$/, "", s); if (v ~ /^\+/ && s !~ /^\+/) s = "+" s; print s }'
+}
+
+resolve_target() {
+  local t="$1"
+  [[ -n ${t} ]] || die "give a connect code or the server IP"
+  t="${t//[[:space:]]/}"
+  if [[ ${t} == "${CODE_PREFIX}"* ]] || parse_code "${t}" 2>/dev/null; then
+    parse_code "${t}" || die "this connect code is not valid (copy the whole nsbw://... line)"
+    T_HOST="${C_HOST}"
+    T_MAIN="${C_MAIN}"
+    T_COMMON="${C_COMMON}"
+    T_HIGH="${C_HIGH}"
+    T_WS="${C_WS}"
+    T_TOKEN="${C_TOKEN}"
+  else
+    host_ok "${t}" || die "not a connect code or an IP/hostname: ${t}"
+    T_HOST="${t}"
+    T_MAIN="${PORT}"
+    T_COMMON=443
+    T_HIGH="${PORT}"
+    T_WS="${WS_PORT}"
+    T_TOKEN=""
+  fi
+  T_HOST_URL="${T_HOST}"
+  if [[ ${T_HOST} == *:* ]]; then
+    T_HOST_URL="[${T_HOST}]"
+  fi
+}
+
+T_HOST=""
+T_HOST_URL=""
+T_MAIN=5201
+T_COMMON=443
+T_HIGH=5201
+T_WS=0
+T_TOKEN=""
+DUR=4
+OMIT=1
+UDUR=2
+PDUR=3
+PAR=4
+PAR_DEF=4
+UDP_FRACS=""
+UDP_CAP=500
 
 run_client() {
-  local deps=(iperf3 jq ping awk timeout)
-  check_deps "${deps[@]}"
-  if iperf3 --help 2>&1 | grep -q -- '--connect-timeout'; then
-    HAS_CONNECT_TIMEOUT=1
+  resolve_target "${TARGET}"
+  check_deps iperf3 jq ping awk timeout
+  if iperf3 --help 2>&1 | grep -q -- '--connect-timeout'; then HAS_CT=1; fi
+  if iperf3 --help 2>&1 | grep -q -- '--dont-fragment'; then HAS_DF=1; fi
+  WORK="$(mktemp -d "${TMPDIR:-/tmp}/bwtest.XXXXXX")"
+  trap cleanup EXIT
+  trap on_signal INT TERM HUP
+  profile_setup
+  R=()
+  STEP_LINES=()
+  STEP_I=0
+  DONE_EST=0
+  say ""
+  say " ${C_BOLD}${PROG} ${VERSION}${C_RESET} ${C_DIM}${G_DOT} client ${G_TO} ${T_HOST} ${G_DOT} ${PROFILE} profile ${G_DOT} @NetShell_IR${C_RESET}"
+  say ""
+  if ! port_open "${T_HOST}" "${T_MAIN}" 4; then
+    die "cannot reach ${T_HOST}:${T_MAIN}. Is '${PROG} server' running there and the port open?"
   fi
-  if [[ -n ${JSON_OUT} ]]; then
-    local jd
-    jd="$(dirname -- "${JSON_OUT}")"
-    [[ -d ${jd} && -w ${jd} ]] || die "cannot write JSON report to ${JSON_OUT}"
+  if ! skipped ws && [[ ${T_WS} != 0 && -n ${T_TOKEN} ]]; then
+    ensure_wstunnel || WST_BIN=""
   fi
-  T_HOST="${TARGET}"
-  T_PORT="${PORT}"
-  if [[ -n ${SSH_TARGET} ]]; then
-    start_remote_server
+  local steps=(latency tcp_down tcp_up)
+  skipped udp || steps+=(udp)
+  skipped mtu || steps+=(mtu)
+  skipped port || steps+=(port)
+  skipped ws || steps+=(ws)
+  if [[ ${PROFILE} == deep ]]; then
+    steps+=(cc)
   fi
-  preflight
-  if want ws && ((!NO_WS)); then
-    if [[ -n ${SSH_TARGET} && ${REMOTE_WS} -eq 0 ]]; then
-      warn "remote wstunnel is not running, WebSocket test will report a failure"
-    fi
-  fi
-  run_idle_ping
-  if want tcp; then run_tcp; fi
-  if want udp; then
-    run_udp_probe
-    run_udp_ladder
-  fi
-  if want ws; then run_ws; fi
-  if want bloat; then run_bloat; fi
-  compute_verdicts
-  print_summary
-  if [[ -n ${JSON_OUT} ]]; then
-    write_json "${JSON_OUT}"
-  fi
-}
-
-UI_ACTIVE=0
-UI_ROWS=24
-UI_COLS=80
-UI_W=66
-UI_SIMPLE=0
-UI_COMPACT=0
-UI_MIN_ROWS=20
-UI_MIN_COLS=78
-FRAME=""
-KEY=""
-MENU_SEL=0
-MAIN_SEL=0
-MENU_PICK=""
-MENU_TITLE=""
-MENU_VALFN=""
-MENU_FOOT="foot_main"
-ASK_RESULT=""
-WRAP_WIDTH=0
-MENU_INT=0
-CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME:-/tmp}/.config}/netshell-bwtest"
-CONFIG_FILE="${CONFIG_DIR}/config"
-LAST_REPORT="${CONFIG_DIR}/last-report.txt"
-LAST_JSON="${CONFIG_DIR}/last-report.json"
-TL="+"
-TR="+"
-BL="+"
-BR="+"
-HZ="-"
-VT="|"
-ARROW=">"
-BAR_F="#"
-BAR_E="."
-DOT="-"
-KUD="Up/Down"
-BX_ON="[x]"
-BX_OFF="[ ]"
-SPIN=("|" "/" "-" "\\")
-LOGO=()
-
-ui_theme() {
-  local loc="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"
-  if [[ ${loc} == *[Uu][Tt][Ff]-8* || ${loc} == *[Uu][Tt][Ff]8* ]]; then
-    TL='╭'
-    TR='╮'
-    BL='╰'
-    BR='╯'
-    HZ='─'
-    VT='│'
-    ARROW='▸'
-    BAR_F='█'
-    BAR_E='░'
-    DOT='·'
-    KUD='↑↓'
-    BX_ON='[✔]'
-    SPIN=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
-  fi
-  mapfile -t LOGO <<'LOGOEOF'
- _  _     _   ___ _        _ _ 
-| \| |___| |_/ __| |_  ___| | |
-| .` / -_)  _\__ \ ' \/ -_) | |
-|_|\_\___|\__|___/_||_\___|_|_|
-LOGOEOF
-}
-
-tl() {
-  case "$1" in
-    l_full) printf '%s' 'Run full test' ;;
-    l_quick) printf '%s' 'Run quick test' ;;
-    l_tests) printf '%s' 'Choose tests' ;;
-    l_target) printf '%s' 'Target, SSH and ports' ;;
-    l_server) printf '%s' 'Start server mode' ;;
-    l_settings) printf '%s' 'Settings' ;;
-    l_deps) printf '%s' 'Check / install dependencies' ;;
-    l_report) printf '%s' 'View last report' ;;
-    l_about) printf '%s' 'About' ;;
-    l_quit) printf '%s' 'Quit' ;;
-    l_back) printf '%s' 'Back' ;;
-    l_done) printf '%s' 'Done' ;;
-    l_host) printf '%s' 'Target host (IP or name)' ;;
-    l_ssh) printf '%s' 'SSH user@host (auto server)' ;;
-    l_port) printf '%s' 'iperf3 port' ;;
-    l_wsport) printf '%s' 'WebSocket port' ;;
-    l_duration) printf '%s' 'Test duration (seconds)' ;;
-    l_parallel) printf '%s' 'Parallel streams' ;;
-    l_rates) printf '%s' 'UDP rates (Mbit/s)' ;;
-    l_sizes) printf '%s' 'UDP packet sizes (bytes)' ;;
-    l_json) printf '%s' 'JSON report path' ;;
-    l_tcp) printf '%s' 'TCP throughput' ;;
-    l_udp) printf '%s' 'UDP ladder + MTU probe' ;;
-    l_ws) printf '%s' 'WebSocket vs raw TCP' ;;
-    l_bloat) printf '%s' 'Bufferbloat' ;;
-    h_full) printf '%s' 'Everything: TCP, UDP, WebSocket and bufferbloat (about 3-5 minutes)' ;;
-    h_quick) printf '%s' 'Shorter tests and fewer UDP steps (about 90 seconds)' ;;
-    h_tests) printf '%s' 'Pick which tests run: TCP, UDP, WebSocket, bufferbloat' ;;
-    h_target) printf '%s' 'Host to measure, optional SSH for automatic server, ports' ;;
-    h_server) printf '%s' 'Run iperf3 + wstunnel here so another machine can test to you' ;;
-    h_settings) printf '%s' 'Duration, streams, UDP rates and sizes, JSON output' ;;
-    h_deps) printf '%s' 'See what is installed and install what is missing' ;;
-    h_report) printf '%s' 'Open the report from the last run' ;;
-    h_about) printf '%s' 'Version, author and links' ;;
-    h_quit) printf '%s' 'Leave the menu' ;;
-    h_host) printf '%s' 'The server you want to measure against' ;;
-    h_ssh) printf '%s' 'If set, the remote server is started and stopped for you' ;;
-    h_json) printf '%s' 'Where to save the machine-readable report (- = none)' ;;
-    ti_main) printf '%s' 'Main menu' ;;
-    ti_tests) printf '%s' 'Choose tests' ;;
-    ti_target) printf '%s' 'Target, SSH and ports' ;;
-    ti_settings) printf '%s' 'Settings' ;;
-    foot_main) printf '%s' '@UD@ move  @DOT@  Enter select  @DOT@  0-9 shortcut  @DOT@  q quit' ;;
-    foot_sub) printf '%s' '@UD@ move  @DOT@  Enter edit  @DOT@  0-9 shortcut  @DOT@  q back' ;;
-    foot_toggle) printf '%s' '@UD@ move  @DOT@  Enter/Space toggle  @DOT@  q done' ;;
-    st_target) printf '%s' 'Target' ;;
-    st_ports) printf '%s' 'Ports' ;;
-    st_tests) printf '%s' 'Tests' ;;
-    unset) printf '%s' 'not set' ;;
-    dflt) printf '%s' 'default' ;;
-    err_target) printf '%s' 'Set a target host first (Target, SSH and ports).' ;;
-    err_host) printf '%s' 'That is not a valid IP address or host name.' ;;
-    err_ssh) printf '%s' 'Use the form user@host, for example root@203.0.113.10.' ;;
-    err_port) printf '%s' 'A port is a number from 1 to 65535.' ;;
-    err_num) printf '%s' 'Enter a whole number between @1@ and @2@.' ;;
-    err_rates) printf '%s' 'Use comma separated Mbit/s values, for example 10,25,50,100.' ;;
-    err_sizes) printf '%s' 'Use comma separated sizes from 200 to 1472, for example 1200,1400,1472.' ;;
-    err_json) printf '%s' 'That folder does not exist or is not writable.' ;;
-    err_empty) printf '%s' 'This value is required.' ;;
-    err_tests) printf '%s' 'Keep at least one test selected.' ;;
-    p_hint) printf '%s' 'Enter = keep current  |  - = clear / default' ;;
-    press_key) printf '%s' 'Press any key to continue' ;;
-    run_full) printf '%s' 'Running full test' ;;
-    run_quick) printf '%s' 'Running quick test' ;;
-    run_cancel) printf '%s' 'q = cancel' ;;
-    run_cancelled) printf '%s' 'The run was cancelled.' ;;
-    run_failed) printf '%s' 'The run failed:' ;;
-    res_title) printf '%s' 'Results' ;;
-    no_report) printf '%s' 'There is no report yet. Run a test first.' ;;
-    pager_keys) printf '%s' '@UD@ scroll  @DOT@  PgUp/PgDn  @DOT@  q back' ;;
-    srv_bg) printf '%s' 'Run in the background? [y/N]' ;;
-    srv_fg) printf '%s' 'Server running. Press Ctrl-C to stop it and return to the menu.' ;;
-    srv_bgdone) printf '%s' 'Server is running in the background. Stop it later with: bwtest.sh stop' ;;
-    srv_client) printf '%s' 'On the other machine run:' ;;
-    dep_install) printf '%s' 'Install the missing packages now? [Y/n]' ;;
-    dep_ws) printf '%s' 'Download wstunnel now? [y/N]' ;;
-    dep_ok) printf '%s' 'Everything needed is installed.' ;;
-    about_1) printf '%s' 'Measures TCP, UDP and WebSocket bandwidth and path health' ;;
-    about_2) printf '%s' 'between two Linux servers and explains what is wrong.' ;;
-    *) return 0 ;;
-  esac
-}
-
-t() {
-  local out
-  out="$(tl "$1")"
-  out="${out//@UD@/${KUD}}"
-  out="${out//@DOT@/${DOT}}"
-  printf '%s' "${out}"
-}
-
-tf() {
-  local s
-  s="$(t "$1")"
-  s="${s//@1@/${2:-}}"
-  s="${s//@2@/${3:-}}"
-  printf '%s' "${s}"
-}
-
-rep() {
-  local s n="$2"
-  if ((n < 0)); then n=0; fi
-  printf -v s '%*s' "${n}" ''
-  printf '%s' "${s// /$1}"
-}
-
-fr() {
-  FRAME+="$1"$'\033[K\n'
-}
-
-fr_flush() {
-  printf '\033[H%s\033[J' "${FRAME}"
-  FRAME=""
-}
-
-ui_size() {
-  local r c
-  if read -r r c < <(stty size 2>/dev/null </dev/tty); then
-    if [[ ${r} =~ ^[0-9]+$ && ${c} =~ ^[0-9]+$ && ${r} -gt 0 ]]; then
-      UI_ROWS="${r}"
-      UI_COLS="${c}"
-    fi
-  fi
-  UI_W=$((UI_COLS - 4))
-  if ((UI_W > 68)); then UI_W=68; fi
-  UI_COMPACT=0
-  if ((UI_ROWS < 28)); then UI_COMPACT=1; fi
-}
-
-ui_too_small() {
-  ((UI_ROWS < UI_MIN_ROWS || UI_COLS < UI_MIN_COLS))
-}
-
-ui_enter() {
-  if ((UI_SIMPLE || UI_ACTIVE)); then
-    return 0
-  fi
-  UI_ACTIVE=1
-  printf '\033[?1049h\033[?25l'
-}
-
-ui_leave() {
-  if ((UI_ACTIVE)); then
-    UI_ACTIVE=0
-    printf '\033[?25h\033[?1049l'
-    stty sane 2>/dev/null </dev/tty || true
-  fi
-}
-
-ui_suspend() {
-  if ((UI_ACTIVE)); then
-    printf '\033[?25h\033[2J\033[H'
-  fi
-}
-
-ui_resume() {
-  if ((UI_ACTIVE)); then
+  STEP_N=${#steps[@]}
+  local n s
+  n="$(wc -w <<<"${UDP_FRACS}")"
+  TOTAL_EST=3
+  for s in "${steps[@]}"; do
+    case "${s}" in
+      tcp_down | tcp_up) TOTAL_EST=$((TOTAL_EST + (DUR + OMIT + 1) * 2)) ;;
+      udp) TOTAL_EST=$((TOTAL_EST + (UDUR + 1) * n * 2)) ;;
+      mtu) TOTAL_EST=$((TOTAL_EST + 4)) ;;
+      port) TOTAL_EST=$((TOTAL_EST + PDUR * 2 + 9)) ;;
+      ws) TOTAL_EST=$((TOTAL_EST + DUR + 3)) ;;
+      cc) TOTAL_EST=$((TOTAL_EST + (DUR + OMIT + 1) * 2)) ;;
+    esac
+  done
+  RUN_T0="$(now_us)"
+  if ((TTY_OUT)); then
     printf '\033[?25l'
+    UI_ON=1
   fi
-}
-
-read_key() {
-  local to="${1:-0.5}" c="" rest="" rc=0
-  KEY=""
-  IFS= read -rsn1 -t "${to}" c || rc=$?
-  if ((rc > 128)); then
-    return 1
-  fi
-  if ((rc != 0)); then
-    KEY="EOF"
-    return 0
-  fi
-  case "${c}" in
-    "") KEY="ENTER" ;;
-    " ") KEY="SPACE" ;;
-    $'\177' | $'\010') KEY="BS" ;;
-    $'\033')
-      IFS= read -rsn2 -t 0.05 rest || true
-      case "${rest}" in
-        "[A" | "OA") KEY="UP" ;;
-        "[B" | "OB") KEY="DOWN" ;;
-        "[C" | "OC") KEY="RIGHT" ;;
-        "[D" | "OD") KEY="LEFT" ;;
-        "[H" | "OH") KEY="HOME" ;;
-        "[F" | "OF") KEY="END" ;;
-        "[5")
-          IFS= read -rsn1 -t 0.05 _ || true
-          KEY="PGUP"
-          ;;
-        "[6")
-          IFS= read -rsn1 -t 0.05 _ || true
-          KEY="PGDN"
-          ;;
-        "[1" | "[4" | "[3" | "[2")
-          IFS= read -rsn1 -t 0.05 _ || true
-          if [[ ${rest} == "[1" ]]; then KEY="HOME"; elif [[ ${rest} == "[4" ]]; then KEY="END"; else KEY="NONE"; fi
-          ;;
-        "") KEY="ESC" ;;
-        *) KEY="NONE" ;;
-      esac
-      ;;
-    *) KEY="${c}" ;;
-  esac
-  return 0
-}
-
-wait_key() {
-  while :; do
-    if read_key 1; then
-      return 0
-    fi
-  done
-}
-
-pad_to() {
-  local s="$1" n="$2" len="${#1}"
-  if ((len > n)); then
-    printf '%s' "${s:0:n}"
-  else
-    printf '%s%*s' "${s}" "$((n - len))" ''
-  fi
-}
-
-ui_header() {
-  local inner=$((UI_W - 2)) i left right pad
-  local rights=("" "bandwidth & path-health" "v${VERSION} ${DOT} MIT" "@NetShell_IR")
-  fr " ${C_CYAN}${TL}$(rep "${HZ}" "${inner}")${TR}${C_RESET}"
-  if ((UI_COMPACT)); then
-    left="  NetShell bwtest v${VERSION}"
-    right="@NetShell_IR"
-    pad=$((inner - ${#left} - ${#right} - 2))
-    if ((pad < 1)); then pad=1; fi
-    fr " ${C_CYAN}${VT}${C_RESET}${C_BOLD}${left}${C_RESET}$(rep ' ' "${pad}")${C_CYAN}${right}${C_RESET}  ${C_CYAN}${VT}${C_RESET}"
-  else
-    for i in 0 1 2 3; do
-      left="$(pad_to "${LOGO[${i}]:-}" 32)"
-      right="${rights[${i}]}"
-      pad=$((inner - 2 - 32 - 3 - ${#right}))
-      if ((pad < 0)); then pad=0; fi
-      fr " ${C_CYAN}${VT}${C_RESET}  ${C_BOLD}${C_CYAN}${left}${C_RESET}   ${C_DIM}${right}${C_RESET}$(rep ' ' "${pad}")${C_CYAN}${VT}${C_RESET}"
-    done
-  fi
-  fr " ${C_CYAN}${BL}$(rep "${HZ}" "${inner}")${BR}${C_RESET}"
-}
-
-ui_status() {
-  local hv col sv timing
-  if [[ -z ${TARGET} ]]; then
-    hv="$(t unset)"
-    col="${C_YELLOW}"
-  else
-    hv="${TARGET:0:30}"
-    col="${C_GREEN}"
-  fi
-  sv="${SSH_TARGET:--}"
-  fr " ${C_DIM}$(t st_target):${C_RESET} ${col}${hv}${C_RESET}   ${C_DIM}SSH:${C_RESET} ${sv:0:28}   ${C_DIM}$(t st_ports):${C_RESET} ${PORT}/${WS_PORT}"
-  if [[ -z ${DURATION} && -z ${PARALLEL} ]]; then
-    timing="$(t dflt)"
-  else
-    timing="${DURATION:-~}s x${PARALLEL:-~}"
-  fi
-  fr " ${C_DIM}$(t st_tests):${C_RESET} ${ONLY}   ${C_DIM}${DOT}${C_RESET} ${timing}"
-}
-
-ui_draw_menu() {
-  local ids=("$@") n=$# i id lbl val num row padw valcol
-  FRAME=""
-  ui_header
-  ui_status
-  fr ""
-  if [[ -n ${MENU_TITLE} ]]; then
-    fr " ${C_BOLD}$(t "${MENU_TITLE}")${C_RESET}"
-    fr ""
-  fi
-  for ((i = 0; i < n; i++)); do
-    id="${ids[${i}]}"
-    lbl="$(t "l_${id}")"
-    if ((i == n - 1)); then num=0; else num=$((i + 1)); fi
-    val=""
-    if [[ -n ${MENU_VALFN} ]]; then
-      val="$("${MENU_VALFN}" "${id}")"
-    fi
-    valcol="${C_CYAN}"
-    if [[ ${val} == "${BX_ON}"* ]]; then valcol="${C_GREEN}"; fi
-    padw=36
-    if [[ -z ${val} ]]; then padw=$((UI_W - 2)); fi
-    if ((i == MENU_SEL)); then
-      row=" ${ARROW} ${num}  ${lbl}"
-      row="$(pad_to "${row}" "${padw}")${val:0:$((UI_W - 38))}"
-      fr " ${C_BAR}$(pad_to "${row}" "$((UI_W - 2))")${C_RESET}"
-    else
-      row="   ${C_DIM}${num}${C_RESET}  ${lbl}"
-      row+="$(rep ' ' "$((padw - 5 - ${#lbl}))")"
-      fr " ${row}${valcol}${val:0:$((UI_W - 38))}${C_RESET}"
-    fi
-  done
-  fr ""
-  fr " ${C_DIM}$(t "h_${ids[${MENU_SEL}]}")${C_RESET}"
-  fr ""
-  fr " ${C_DIM}$(t "${MENU_FOOT}")${C_RESET}"
-  fr_flush
-}
-
-ui_menu_simple() {
-  local ids=("$@") n=$# i id lbl val num choice
-  MENU_PICK=""
-  while :; do
-    printf '\nNetShell bwtest v%s  (@NetShell_IR)\n' "${VERSION}"
-    printf '%s: %s | SSH: %s | %s: %s/%s\n' "$(t st_target)" "${TARGET:-$(t unset)}" "${SSH_TARGET:--}" "$(t st_ports)" "${PORT}" "${WS_PORT}"
-    if [[ -n ${MENU_TITLE} ]]; then
-      printf '\n== %s ==\n' "$(t "${MENU_TITLE}")"
-    fi
-    for ((i = 0; i < n; i++)); do
-      id="${ids[${i}]}"
-      lbl="$(t "l_${id}")"
-      if ((i == n - 1)); then num=0; else num=$((i + 1)); fi
-      val=""
-      if [[ -n ${MENU_VALFN} ]]; then
-        val="$("${MENU_VALFN}" "${id}")"
-      fi
-      printf '  %s) %s%s\n' "${num}" "${lbl}" "${val:+   [${val}]}"
-    done
-    if ! read -r -p "> " choice; then
-      MENU_PICK=""
-      return 0
-    fi
-    case "${choice}" in
-      q | Q | "")
-        MENU_PICK=""
-        return 0
-        ;;
-      0)
-        MENU_PICK="${ids[$((n - 1))]}"
-        return 0
-        ;;
-      [1-9])
-        if ((choice <= n - 1)); then
-          MENU_PICK="${ids[$((choice - 1))]}"
-          return 0
-        fi
-        ;;
-    esac
-    printf '?\n'
-  done
-}
-
-ui_menu() {
-  local ids=("$@") n=$# redraw=1 oldr=0 oldc=0 idx
-  if ((UI_SIMPLE)); then
-    ui_menu_simple "$@"
-    return 0
-  fi
-  MENU_PICK=""
-  while :; do
-    ui_size
-    if ((UI_ROWS != oldr || UI_COLS != oldc)); then
-      oldr="${UI_ROWS}"
-      oldc="${UI_COLS}"
-      redraw=1
-    fi
-    if ((redraw)); then
-      if ui_too_small; then
-        FRAME=""
-        fr " NetShell bwtest v${VERSION}"
-        fr " Terminal too small: need ${UI_MIN_COLS}x${UI_MIN_ROWS}, have ${UI_COLS}x${UI_ROWS}. q = back"
-        fr_flush
-      else
-        ui_draw_menu "${ids[@]}"
-      fi
-      redraw=0
-    fi
-    if ! read_key 0.4; then
-      continue
-    fi
-    case "${KEY}" in
-      UP | k)
-        MENU_SEL=$(((MENU_SEL + n - 1) % n))
-        redraw=1
-        ;;
-      DOWN | j)
-        MENU_SEL=$(((MENU_SEL + 1) % n))
-        redraw=1
-        ;;
-      HOME | g)
-        MENU_SEL=0
-        redraw=1
-        ;;
-      END | G)
-        MENU_SEL=$((n - 1))
-        redraw=1
-        ;;
-      ENTER | SPACE | RIGHT | l)
-        MENU_PICK="${ids[${MENU_SEL}]}"
-        return 0
-        ;;
-      q | Q | ESC | LEFT | h | EOF)
-        MENU_PICK=""
-        return 0
-        ;;
-      0)
-        MENU_SEL=$((n - 1))
-        MENU_PICK="${ids[${MENU_SEL}]}"
-        return 0
-        ;;
-      [1-9])
-        idx=$((KEY - 1))
-        if ((idx < n - 1)); then
-          MENU_SEL="${idx}"
-          MENU_PICK="${ids[${idx}]}"
-          return 0
-        fi
-        ;;
+  for s in "${steps[@]}"; do
+    case "${s}" in
+      latency) test_latency ;;
+      tcp_down) test_tcp down ;;
+      tcp_up) test_tcp up ;;
+      udp) test_udp ;;
+      mtu) test_mtu ;;
+      port) test_port ;;
+      ws) test_ws ;;
+      cc) test_cc ;;
     esac
   done
-}
-
-ui_notice() {
-  local kind="$1" text="$2" col="${C_CYAN}"
-  case "${kind}" in
-    err) col="${C_RED}" ;;
-    warn) col="${C_YELLOW}" ;;
-    ok) col="${C_GREEN}" ;;
-  esac
-  if ((UI_SIMPLE)); then
-    printf '\n%s\n' "${text}"
-    read -r -p "$(t press_key) " _ || true
-    return 0
-  fi
-  FRAME=""
-  ui_header
-  ui_status
-  fr ""
-  fr " ${col}${text}${C_RESET}"
-  fr ""
-  fr " ${C_DIM}$(t press_key)${C_RESET}"
-  fr_flush
-  wait_key
-}
-
-ui_pager() {
-  local file="$1" title="$2" lines=() total top=0 h maxtop i end redraw=1 oldr=0 oldc=0
-  mapfile -t lines <"${file}"
-  total="${#lines[@]}"
-  if ((UI_SIMPLE)); then
-    cat "${file}"
-    read -r -p "$(t press_key) " _ || true
-    return 0
-  fi
-  while :; do
-    ui_size
-    if ((UI_ROWS != oldr || UI_COLS != oldc)); then
-      oldr="${UI_ROWS}"
-      oldc="${UI_COLS}"
-      redraw=1
-    fi
-    h=$((UI_ROWS - 3))
-    if ((h < 5)); then h=5; fi
-    maxtop=$((total - h))
-    if ((maxtop < 0)); then maxtop=0; fi
-    if ((top > maxtop)); then top="${maxtop}"; fi
-    if ((redraw)); then
-      FRAME=""
-      fr "${C_CYAN}${TL}${HZ} ${C_BOLD}${title}${C_RESET}${C_CYAN} $(rep "${HZ}" "$((UI_COLS - 8 - ${#title}))")${C_RESET}"
-      end=$((top + h))
-      for ((i = top; i < end; i++)); do
-        if ((i < total)); then
-          fr "${C_CYAN}${VT}${C_RESET} ${lines[${i}]}${C_RESET}"
-        else
-          fr "${C_CYAN}${VT}${C_RESET}"
-        fi
-      done
-      if ((end > total)); then end="${total}"; fi
-      fr "${C_CYAN}${BL}${HZ}${C_RESET} ${C_DIM}$((top + 1))-${end}/${total}  ${DOT}  $(t pager_keys)${C_RESET}"
-      fr_flush
-      redraw=0
-    fi
-    if ! read_key 0.4; then
-      continue
-    fi
-    case "${KEY}" in
-      UP | k)
-        if ((top > 0)); then top=$((top - 1)); fi
-        redraw=1
-        ;;
-      DOWN | j)
-        top=$((top + 1))
-        redraw=1
-        ;;
-      PGUP | b)
-        top=$((top - h + 1))
-        if ((top < 0)); then top=0; fi
-        redraw=1
-        ;;
-      PGDN | SPACE | f)
-        top=$((top + h - 1))
-        redraw=1
-        ;;
-      HOME | g)
-        top=0
-        redraw=1
-        ;;
-      END | G)
-        top="${maxtop}"
-        redraw=1
-        ;;
-      q | Q | ESC | ENTER | LEFT | h | EOF) return 0 ;;
-    esac
-  done
-}
-
-ask_value() {
-  local label="$1" cur="$2" validator="$3" required="${4:-0}" line msg
-  ASK_RESULT=""
-  printf '\n %s\n' "$(t p_hint)"
-  while :; do
+  if ((UI_ON)); then
     printf '\033[?25h'
-    if ! IFS= read -e -r -p " ${label} [${cur:--}] > " line; then
-      line=""
-    fi
-    if ((UI_ACTIVE)); then printf '\033[?25l'; fi
-    if [[ -z ${line} ]]; then
-      return 1
-    fi
-    if [[ ${line} == "-" ]]; then
-      if ((required)); then
-        printf ' %s%s%s\n' "${C_RED}" "$(t err_empty)" "${C_RESET}"
-        continue
+    UI_ON=0
+  fi
+  rset meta.seconds "$(elapsed_s "${RUN_T0}")"
+  rset meta.time "$(date '+%Y-%m-%d %H:%M %z')"
+  compute_verdicts
+  compute_grades
+  compute_transport
+  print_report
+  if ((!NO_REPORT)); then
+    local stamp base prev=""
+    stamp="$(date '+%Y%m%d-%H%M%S')"
+    mkdir -p "${REPORT_DIR}" 2>/dev/null || true
+    if [[ -d ${REPORT_DIR} && -w ${REPORT_DIR} ]]; then
+      prev="$(find "${REPORT_DIR}" -maxdepth 1 -name '*.json' 2>/dev/null | sort | tail -n 1)"
+      base="${REPORT_DIR}/${stamp}"
+      write_json "${base}.json"
+      {
+        printf '%s\n' "${STEP_LINES[@]}" | awk -F'|' '{ g = ($1 == "ok") ? "OK  " : ($1 == "warn") ? "WARN" : ($1 == "bad") ? "FAIL" : "-   "; printf " [%s] %-13s %s\n", g, $2, $3 }'
+        print_report
+      } | sed $'s/\033\\[[0-9;]*m//g' >"${base}.txt"
+      say ""
+      say " ${C_DIM}saved ${base}.txt and ${base}.json${C_RESET}"
+      if ((COMPARE)); then
+        if [[ -n ${COMPARE_FILE} ]]; then
+          prev="${COMPARE_FILE}"
+        fi
+        if [[ -n ${prev} && -f ${prev} ]]; then
+          compare_reports "${prev}"
+        else
+          say " ${C_DIM}no previous report to compare with${C_RESET}"
+        fi
       fi
-      ASK_RESULT=""
-      return 0
+    else
+      warn "cannot write reports to ${REPORT_DIR}"
     fi
-    if msg="$("${validator}" "${line}")"; then
-      ASK_RESULT="${line}"
-      return 0
-    fi
-    printf ' %s%s%s\n' "${C_RED}" "${msg}" "${C_RESET}"
-  done
-}
-
-ipv4_ok() {
-  local IFS=. o
-  [[ $1 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
-  for o in $1; do
-    ((10#${o} <= 255)) || return 1
-  done
-  return 0
-}
-
-host_ok() {
-  local h="$1"
-  [[ -n ${h} && ${#h} -le 253 ]] || return 1
-  if [[ ${h} =~ ^[0-9.]+$ ]]; then
-    ipv4_ok "${h}"
-    return
   fi
-  if [[ ${h} == *:* ]]; then
-    [[ ${h} =~ ^[0-9A-Fa-f:.]+$ && ${h} == *:*:* ]]
-    return
-  fi
-  [[ ${h} =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]
+  say ""
 }
 
-v_host() {
-  if host_ok "$1"; then
-    return 0
-  fi
-  tf err_host
-  return 1
-}
-
-v_ssh() {
-  local u="${1%%@*}" h="${1#*@}"
-  if [[ $1 == *@* && ${u} =~ ^[A-Za-z0-9._-]+$ ]] && host_ok "${h}"; then
-    return 0
-  fi
-  tf err_ssh
-  return 1
-}
-
-v_port() {
-  if is_uint "$1" && ((10#$1 >= 1 && 10#$1 <= 65535)); then
-    return 0
-  fi
-  tf err_port
-  return 1
-}
-
-v_num() {
-  if is_uint "$3" && ((10#$3 >= $1 && 10#$3 <= $2)); then
-    return 0
-  fi
-  tf err_num "$1" "$2"
-  return 1
-}
-
-v_duration() {
-  v_num 3 3600 "$1"
-}
-
-v_parallel() {
-  v_num 2 128 "$1"
-}
-
-list_in_range() {
-  local list="$1" lo="$2" hi="$3" item
-  local -a items=()
-  is_list "${list}" || return 1
-  IFS=, read -ra items <<<"${list}"
-  for item in "${items[@]}"; do
-    ((10#${item} >= lo && 10#${item} <= hi)) || return 1
-  done
-  return 0
-}
-
-v_rates() {
-  if list_in_range "$1" 1 10000; then
-    return 0
-  fi
-  tf err_rates
-  return 1
-}
-
-v_sizes() {
-  if list_in_range "$1" 200 1472; then
-    return 0
-  fi
-  tf err_sizes
-  return 1
-}
-
-v_json() {
-  local p="${1/#\~/${HOME:-}}" d
-  d="$(dirname -- "${p}")"
-  if [[ -d ${d} && -w ${d} && ! -d ${p} ]]; then
-    return 0
-  fi
-  tf err_json
-  return 1
-}
+LAST_TARGET=""
+MENU_PICK=0
+KEY=""
 
 save_config() {
   mkdir -p "${CONFIG_DIR}" 2>/dev/null || return 0
   {
-    printf 'TARGET=%s\n' "${TARGET}"
-    printf 'SSH=%s\n' "${SSH_TARGET}"
+    printf 'PROFILE=%s\n' "${PROFILE}"
+    printf 'PARALLEL=%s\n' "${PARALLEL}"
     printf 'PORT=%s\n' "${PORT}"
     printf 'WS_PORT=%s\n' "${WS_PORT}"
-    printf 'DURATION=%s\n' "${DURATION}"
-    printf 'PARALLEL=%s\n' "${PARALLEL}"
-    printf 'UDP_RATES=%s\n' "${UDP_RATES}"
-    printf 'UDP_SIZES=%s\n' "${UDP_SIZES}"
-    printf 'JSON=%s\n' "${JSON_OUT}"
-    printf 'ONLY=%s\n' "${ONLY}"
-  } >"${CONFIG_FILE}.tmp" 2>/dev/null || return 0
-  chmod 600 "${CONFIG_FILE}.tmp" 2>/dev/null || true
-  mv -f "${CONFIG_FILE}.tmp" "${CONFIG_FILE}" 2>/dev/null || true
+    printf 'TIMEOUT_MIN=%s\n' "${TIMEOUT_MIN}"
+    printf 'LAST_TARGET=%s\n' "${LAST_TARGET}"
+  } >"${CONFIG_FILE}.tmp" 2>/dev/null && mv -f "${CONFIG_FILE}.tmp" "${CONFIG_FILE}" 2>/dev/null || true
 }
 
 load_config() {
-  local k v t ok
   [[ -f ${CONFIG_FILE} && -r ${CONFIG_FILE} ]] || return 0
+  local k v
   while IFS='=' read -r k v; do
-    [[ -n ${v} ]] || continue
     case "${k}" in
-      TARGET) if host_ok "${v}"; then TARGET="${v}"; fi ;;
-      SSH) if v_ssh "${v}" >/dev/null; then SSH_TARGET="${v}"; fi ;;
-      PORT) if v_port "${v}" >/dev/null; then PORT=$((10#${v})); fi ;;
-      WS_PORT) if v_port "${v}" >/dev/null; then WS_PORT=$((10#${v})); fi ;;
-      DURATION) if v_duration "${v}" >/dev/null; then DURATION=$((10#${v})); fi ;;
-      PARALLEL) if v_parallel "${v}" >/dev/null; then PARALLEL=$((10#${v})); fi ;;
-      UDP_RATES) if v_rates "${v}" >/dev/null; then UDP_RATES="${v}"; fi ;;
-      UDP_SIZES) if v_sizes "${v}" >/dev/null; then UDP_SIZES="${v}"; fi ;;
-      JSON) JSON_OUT="${v}" ;;
-      ONLY)
-        ok=1
-        IFS=, read -ra _cfg_only <<<"${v}"
-        for t in "${_cfg_only[@]}"; do
-          case "${t}" in
-            tcp | udp | ws | bloat) ;;
-            *) ok=0 ;;
-          esac
-        done
-        if ((ok)); then ONLY="${v}"; fi
-        ;;
+      PROFILE) [[ ${v} =~ ^(quick|normal|deep)$ ]] && PROFILE="${v}" ;;
+      PARALLEL) [[ -z ${v} || (${v} =~ ^[0-9]+$ && ${v} -ge 1 && ${v} -le 32) ]] && PARALLEL="${v}" ;;
+      PORT) is_port "${v}" && PORT="${v}" ;;
+      WS_PORT) is_port "${v}" && WS_PORT="${v}" ;;
+      TIMEOUT_MIN) is_uint "${v}" && TIMEOUT_MIN="${v}" ;;
+      LAST_TARGET) LAST_TARGET="${v}" ;;
     esac
-  done <"${CONFIG_FILE}"
+  done <"${CONFIG_FILE}" 2>/dev/null || true
 }
 
-own_ip() {
-  local ip=""
-  if command -v hostname >/dev/null 2>&1; then
-    ip="$(hostname -I 2>/dev/null | awk '{ print $1 }')"
-  fi
-  printf '%s' "${ip:-<this-server-ip>}"
-}
-
-estimate_steps() {
-  local q="$1" n=3 nr ns
-  if [[ -n ${UDP_RATES} ]]; then
-    IFS=, read -ra _est <<<"${UDP_RATES}"
-    nr="${#_est[@]}"
-  elif ((q)); then nr=3; else nr=5; fi
-  if [[ -n ${UDP_SIZES} ]]; then
-    IFS=, read -ra _est <<<"${UDP_SIZES}"
-    ns="${#_est[@]}"
-  elif ((q)); then ns=5; else ns=7; fi
-  if want tcp; then
-    n=$((n + 5))
-    if ((q)); then n=$((n + 1)); else n=$((n + 4)); fi
-  fi
-  if want udp; then n=$((n + 2 * (ns + 2) + 2 * nr)); fi
-  if want ws; then n=$((n + 3)); fi
-  if want bloat; then n=$((n + 2)); fi
-  echo "${n}"
-}
-
-fmt_elapsed() {
-  printf '%d:%02d' "$(($1 / 60))" "$(($1 % 60))"
-}
-
-ui_running() {
-  local title="$1" start="$2" steps="$3" expected="$4" frame="$5" errf="$6"
-  local pct filled width cur sub1 sub2 el
-  pct=$((steps * 100 / expected))
-  if ((pct > 99)); then pct=99; fi
-  width=$((UI_W - 12))
-  if ((width < 10)); then width=10; fi
-  filled=$((pct * width / 100))
-  el=$((SECONDS - start))
-  local plain
-  plain="$(sed $'s/\033\\[[0-9;]*m//g' "${errf}" 2>/dev/null || true)"
-  cur="$(grep '^\[\*\]' <<<"${plain}" | tail -n 1 | cut -c5- || true)"
-  sub1="$(grep -v '^\[\*\]' <<<"${plain}" | tail -n 1 | sed 's/^ *//' || true)"
-  sub2="$(grep '^\[!\]' <<<"${plain}" | tail -n 1 | cut -c5- || true)"
-  FRAME=""
-  ui_header
-  ui_status
-  fr ""
-  fr " ${C_CYAN}${SPIN[$((frame % ${#SPIN[@]}))]}${C_RESET} ${C_BOLD}${title}${C_RESET}   ${C_DIM}$(fmt_elapsed "${el}")${C_RESET}"
-  fr ""
-  fr " ${C_CYAN}$(rep "${BAR_F}" "${filled}")${C_DIM}$(rep "${BAR_E}" "$((width - filled))")${C_RESET} ${pct}%"
-  fr ""
-  fr " ${C_BOLD}${ARROW}${C_RESET} ${cur:0:$((UI_W - 4))}"
-  fr "   ${C_DIM}${sub1:0:$((UI_W - 6))}${C_RESET}"
-  if [[ -n ${sub2} ]]; then
-    fr "   ${C_YELLOW}${sub2:0:$((UI_W - 6))}${C_RESET}"
+read_key() {
+  local c="" rest=""
+  KEY=""
+  IFS= read -rsn1 c || return 1
+  if [[ ${c} == $'\033' ]]; then
+    IFS= read -rsn2 -t 0.05 rest || true
+    case "${rest}" in
+      "[A" | "OA") KEY=UP ;;
+      "[B" | "OB") KEY=DOWN ;;
+      "") KEY=ESC ;;
+      *) KEY=OTHER ;;
+    esac
+  elif [[ -z ${c} ]]; then
+    KEY=ENTER
   else
-    fr ""
+    KEY="${c}"
   fi
-  fr ""
-  fr " ${C_DIM}$(t run_cancel)${C_RESET}"
-  fr_flush
 }
 
-menu_child_test() {
-  UI_ACTIVE=0
-  MODE=client
-  TARGET="$1"
-  QUICK="$2"
-  JSON_OUT="$3"
-  if [[ ${COLOR_MODE} != never ]]; then COLOR_MODE=always; fi
-  WRAP_WIDTH=$((UI_COLS - 6))
-  if ((WRAP_WIDTH > 100)); then WRAP_WIDTH=100; fi
-  WORK="$(mktemp -d "${TMPDIR:-/tmp}/bwtest.XXXXXX")"
-  trap cleanup EXIT
-  trap on_signal INT TERM HUP
-  validate_args
-  init_colors
-  run_client
-}
-
-menu_child_server() {
-  UI_ACTIVE=0
-  MODE=server
-  DAEMON="$1"
-  if (($1 == 0)); then
-    WORK="$(mktemp -d "${TMPDIR:-/tmp}/bwtest.XXXXXX")"
-    trap cleanup EXIT
-    trap on_signal INT TERM HUP
-  fi
-  run_server
-}
-
-menu_child_install() {
-  UI_ACTIVE=0
-  NO_INSTALL=0
-  check_deps iperf3 jq ping awk timeout
-}
-
-menu_child_wstunnel() {
-  UI_ACTIVE=0
-  NO_INSTALL=0
-  WORK="$(mktemp -d "${TMPDIR:-/tmp}/bwtest.XXXXXX")"
-  trap cleanup EXIT
-  ensure_wstunnel
-  sub "wstunnel ready: ${WST_BIN}"
-}
-
-menu_run() {
-  local mode="$1" out err pid steps expected frame=0 start title rc=0 cancelled=0 host json_file
-  host="${TARGET}"
-  if [[ -z ${host} && -n ${SSH_TARGET} ]]; then
-    host="${SSH_TARGET#*@}"
-  fi
-  if [[ -z ${host} ]]; then
-    ui_notice err "$(t err_target)"
-    return 0
-  fi
-  mkdir -p "${CONFIG_DIR}" 2>/dev/null || true
-  out="${WORK}/run.out"
-  err="${WORK}/run.err"
-  : >"${out}"
-  : >"${err}"
-  json_file="${JSON_OUT:-${LAST_JSON}}"
-  json_file="${json_file/#\~/${HOME:-}}"
-  local quick=0
-  if [[ ${mode} == quick ]]; then quick=1; fi
-  expected="$(estimate_steps "${quick}")"
-  if ((quick)); then title="$(t run_quick)"; else title="$(t run_full)"; fi
-  MENU_INT=0
-  trap 'MENU_INT=1' INT
-  menu_child_test "${host}" "${quick}" "${json_file}" >"${out}" 2>"${err}" </dev/null &
-  pid=$!
-  start="${SECONDS}"
-  while kill -0 "${pid}" 2>/dev/null; do
-    steps="$(sed $'s/\033\\[[0-9;]*m//g' "${err}" 2>/dev/null | grep -c '^\[\*\]' || true)"
-    ui_size
-    if ((UI_SIMPLE)); then
-      sleep 1
-    else
-      ui_running "${title}" "${start}" "${steps:-0}" "${expected}" "${frame}" "${err}"
-      frame=$((frame + 1))
-      if read_key 0.12; then
-        case "${KEY}" in
-          q | Q | ESC) MENU_INT=1 ;;
-        esac
-      fi
-    fi
-    if ((MENU_INT)); then
-      cancelled=1
-      kill_tree "${pid}"
-      break
-    fi
+menu_simple() {
+  local title="$1"
+  shift
+  local -a items=("$@") i ans
+  say ""
+  say " ${PROG} ${VERSION} - ${title}"
+  for i in "${!items[@]}"; do
+    IFS='|' read -r key label desc <<<"${items[${i}]}"
+    printf '  %s) %-12s %s\n' "${key}" "${label}" "${desc}"
   done
-  wait "${pid}" 2>/dev/null || rc=$?
-  trap on_signal INT TERM HUP
-  if ((cancelled)); then
-    ui_notice warn "$(t run_cancelled)"
-    return 0
-  fi
-  if ((rc != 0)) || [[ ! -s ${out} ]]; then
-    ui_notice err "$(t run_failed) $(grep -v '^\s*$' "${err}" | tail -n 1 | cut -c1-120)"
-    return 0
-  fi
-  cp -f "${out}" "${LAST_REPORT}" 2>/dev/null || true
-  if [[ -n ${JSON_OUT} ]]; then
-    cp -f "${json_file}" "${LAST_JSON}" 2>/dev/null || true
-  fi
-  ui_pager "${out}" "$(t res_title)  ${DOT}  ${host}"
-}
-
-tests_val() {
-  if [[ $1 == "done" ]]; then
-    return 0
-  fi
-  if want "$1"; then
-    printf '%s' "${BX_ON}"
-  else
-    printf '%s' "${BX_OFF}"
-  fi
-}
-
-toggle_test() {
-  local id="$1" cur=() t keep=()
-  IFS=, read -ra cur <<<"${ONLY}"
-  if want "${id}"; then
-    for t in "${cur[@]}"; do
-      if [[ ${t} != "${id}" ]]; then keep+=("${t}"); fi
-    done
-    if ((${#keep[@]} == 0)); then
-      ui_notice warn "$(t err_tests)"
+  printf ' > '
+  IFS= read -r ans || ans="q"
+  for i in "${!items[@]}"; do
+    IFS='|' read -r key _ _ <<<"${items[${i}]}"
+    if [[ ${ans} == "${key}" ]]; then
+      MENU_PICK="${i}"
       return 0
     fi
-  else
-    keep=("${cur[@]}" "${id}")
-  fi
-  local ordered=() o
-  for o in tcp udp ws bloat; do
-    for t in "${keep[@]}"; do
-      if [[ ${t} == "${o}" ]]; then ordered+=("${o}"); fi
-    done
   done
-  ONLY="$(IFS=,; echo "${ordered[*]}")"
-  save_config
+  MENU_PICK=-1
 }
 
-menu_tests() {
-  MENU_SEL=0
-  while :; do
-    MENU_TITLE="ti_tests"
-    MENU_VALFN="tests_val"
-    MENU_FOOT="foot_toggle"
-    ui_menu tcp udp ws bloat "done"
-    case "${MENU_PICK}" in
-      tcp | udp | ws | bloat) toggle_test "${MENU_PICK}" ;;
-      *) break ;;
-    esac
-  done
-}
-
-target_val() {
-  case "$1" in
-    host) printf '%s' "${TARGET:-$(t unset)}" ;;
-    ssh) printf '%s' "${SSH_TARGET:--}" ;;
-    port) printf '%s' "${PORT}" ;;
-    wsport) printf '%s' "${WS_PORT}" ;;
-  esac
-}
-
-edit_field() {
-  local id="$1" label cur validator required=0
-  label="$(t "l_${id}")"
-  case "${id}" in
-    host)
-      cur="${TARGET}"
-      validator=v_host
-      required=1
-      ;;
-    ssh)
-      cur="${SSH_TARGET}"
-      validator=v_ssh
-      ;;
-    port)
-      cur="${PORT}"
-      validator=v_port
-      required=1
-      ;;
-    wsport)
-      cur="${WS_PORT}"
-      validator=v_port
-      required=1
-      ;;
-    duration)
-      cur="${DURATION}"
-      validator=v_duration
-      ;;
-    parallel)
-      cur="${PARALLEL}"
-      validator=v_parallel
-      ;;
-    rates)
-      cur="${UDP_RATES}"
-      validator=v_rates
-      ;;
-    sizes)
-      cur="${UDP_SIZES}"
-      validator=v_sizes
-      ;;
-    json)
-      cur="${JSON_OUT}"
-      validator=v_json
-      ;;
-    *) return 0 ;;
-  esac
-  if ! ask_value "${label}" "${cur}" "${validator}" "${required}"; then
+menu_select() {
+  local title="$1" foot="$2"
+  shift 2
+  local -a items=("$@")
+  local sel="${MENU_PICK}" i key label desc n=${#items[@]}
+  ((sel >= 0 && sel < n)) || sel=0
+  if ((!TTY_OUT)) || [[ ! -t 0 ]]; then
+    menu_simple "${title}" "${items[@]}"
     return 0
   fi
-  case "${id}" in
-    host) TARGET="${ASK_RESULT}" ;;
-    ssh) SSH_TARGET="${ASK_RESULT}" ;;
-    port) PORT=$((10#${ASK_RESULT})) ;;
-    wsport) WS_PORT=$((10#${ASK_RESULT})) ;;
-    duration) DURATION="${ASK_RESULT:+$((10#${ASK_RESULT}))}" ;;
-    parallel) PARALLEL="${ASK_RESULT:+$((10#${ASK_RESULT}))}" ;;
-    rates) UDP_RATES="${ASK_RESULT}" ;;
-    sizes) UDP_SIZES="${ASK_RESULT}" ;;
-    json) JSON_OUT="${ASK_RESULT/#\~/${HOME:-}}" ;;
-  esac
+  printf '\033[?25l'
+  UI_ON=1
+  while :; do
+    printf '\033[H\033[2J'
+    printf '\n %s%s%s %s%s %s @NetShell_IR%s\n\n' "${C_BOLD}" "${PROG}" "${C_RESET}" "${C_DIM}" "${VERSION}" "${G_DOT}" "${C_RESET}"
+    if [[ -n ${title} ]]; then
+      printf ' %s%s%s\n\n' "${C_BOLD}" "${title}" "${C_RESET}"
+    fi
+    for i in "${!items[@]}"; do
+      IFS='|' read -r key label desc <<<"${items[${i}]}"
+      if ((i == sel)); then
+        printf ' %s%s %s  %-12s%s %s\n' "${C_SEL}" "${G_ARROW}" "${key}" "${label}" "${C_RESET}" "${desc}"
+      else
+        printf '   %s%s%s  %-12s %s%s%s\n' "${C_DIM}" "${key}" "${C_RESET}" "${label}" "${C_DIM}" "${desc}" "${C_RESET}"
+      fi
+    done
+    printf '\n %s%s%s\n' "${C_DIM}" "${foot}" "${C_RESET}"
+    read_key || {
+      MENU_PICK=-1
+      return 0
+    }
+    case "${KEY}" in
+      UP | k) sel=$(((sel - 1 + n) % n)) ;;
+      DOWN | j) sel=$(((sel + 1) % n)) ;;
+      ENTER | " ")
+        MENU_PICK="${sel}"
+        return 0
+        ;;
+      q | Q | ESC)
+        MENU_PICK=-1
+        return 0
+        ;;
+      *)
+        for i in "${!items[@]}"; do
+          IFS='|' read -r key _ _ <<<"${items[${i}]}"
+          if [[ ${KEY} == "${key}" ]]; then
+            MENU_PICK="${i}"
+            return 0
+          fi
+        done
+        ;;
+    esac
+  done
+}
+
+ui_plain() {
+  printf '\033[?25h'
+  UI_ON=0
+  if ((TTY_OUT)); then
+    printf '\033[H\033[2J'
+  fi
+}
+
+pause_enter() {
+  printf '\n %sPress Enter to go back%s ' "${C_DIM}" "${C_RESET}"
+  local _x
+  IFS= read -r _x || true
+}
+
+ask() {
+  local prompt="$1" def="${2:-}" ans=""
+  printf '\033[?25h'
+  if [[ -n ${def} ]]; then
+    printf ' %s %s[%s]%s: ' "${prompt}" "${C_DIM}" "${def}" "${C_RESET}" >&2
+  else
+    printf ' %s: ' "${prompt}" >&2
+  fi
+  IFS= read -r -e ans || ans=""
+  if [[ -z ${ans} ]]; then
+    ans="${def}"
+  fi
+  ASK_VAL="${ans}"
+}
+
+ASK_VAL=""
+
+menu_client() {
+  ui_plain
+  say ""
+  say " ${C_BOLD}Client${C_RESET}  ${C_DIM}paste the connect code from the server, or just its IP${C_RESET}"
+  say ""
+  local t
+  ask "Code or IP" "${LAST_TARGET}"
+  t="${ASK_VAL}"
+  t="${t//[[:space:]]/}"
+  if [[ -z ${t} ]]; then
+    return 0
+  fi
+  if ! (parse_code "${t}" || host_ok "${t}"); then
+    say " ${C_RED}${G_BAD}${C_RESET} that is not a connect code or an IP"
+    pause_enter
+    return 0
+  fi
+  LAST_TARGET="${t}"
   save_config
-}
-
-menu_target() {
-  MENU_SEL=0
-  while :; do
-    MENU_TITLE="ti_target"
-    MENU_VALFN="target_val"
-    MENU_FOOT="foot_sub"
-    ui_menu host ssh port wsport back
-    case "${MENU_PICK}" in
-      host | ssh | port | wsport) edit_field "${MENU_PICK}" ;;
-      *) break ;;
-    esac
-  done
-}
-
-settings_val() {
-  case "$1" in
-    duration) printf '%s' "${DURATION:-$(t dflt)}" ;;
-    parallel) printf '%s' "${PARALLEL:-$(t dflt)}" ;;
-    rates) printf '%s' "${UDP_RATES:-$(t dflt)}" ;;
-    sizes) printf '%s' "${UDP_SIZES:-$(t dflt)}" ;;
-    json) printf '%s' "${JSON_OUT:--}" ;;
-  esac
-}
-
-menu_settings() {
-  MENU_SEL=0
-  while :; do
-    MENU_TITLE="ti_settings"
-    MENU_VALFN="settings_val"
-    MENU_FOOT="foot_sub"
-    ui_menu duration parallel rates sizes json back
-    case "${MENU_PICK}" in
-      duration | parallel | rates | sizes | json) edit_field "${MENU_PICK}" ;;
-      *) break ;;
-    esac
-  done
+  TARGET="${t}"
+  trap 'true' INT
+  (
+    MODE=client
+    run_client
+  ) || true
+  trap on_signal INT TERM HUP
+  pause_enter
 }
 
 menu_server() {
-  local ans="" bg=0 ip out
-  ip="$(own_ip)"
-  ui_suspend
-  printf '\n %s%s%s\n\n' "${C_BOLD}" "$(t l_server)" "${C_RESET}"
-  printf '  iperf3   TCP+UDP %s\n  wstunnel TCP %s\n\n' "${PORT}" "${WS_PORT}"
-  printf '  %s\n    %sbwtest.sh client %s%s\n\n' "$(t srv_client)" "${C_GREEN}" "${ip}" "${C_RESET}"
-  printf '  %s ' "$(t srv_bg)"
-  read -r ans || true
-  if [[ ${ans} =~ ^[Yy] ]]; then bg=1; fi
-  if ((bg)); then
-    out="$(menu_child_server 1 2>&1 || true)"
-    printf '\n%s\n' "$(grep -v '^BWTEST_READY' <<<"${out}")"
-    printf ' %s%s%s\n' "${C_GREEN}" "$(t srv_bgdone)" "${C_RESET}"
-  else
-    printf '\n  %s\n\n' "$(t srv_fg)"
-    trap '' INT
-    menu_child_server 0 &
-    wait $! || true
-    trap on_signal INT TERM HUP
-  fi
-  printf '\n %s%s%s\n' "${C_DIM}" "$(t press_key)" "${C_RESET}"
-  wait_key
-  ui_resume
+  ui_plain
+  trap 'true' INT
+  (
+    MODE=server
+    run_server
+  ) || true
+  trap on_signal INT TERM HUP
+  pause_enter
 }
 
-dep_line() {
-  local name="$1" path="$2"
-  if [[ -n ${path} ]]; then
-    printf '  %s%s%s %-10s %s%s%s\n' "${C_GREEN}" "OK" "${C_RESET}" "${name}" "${C_DIM}" "${path}" "${C_RESET}"
-  else
-    printf '  %s%s%s %-10s %smissing%s\n' "${C_RED}" "--" "${C_RESET}" "${name}" "${C_YELLOW}" "${C_RESET}"
-  fi
-}
-
-menu_deps() {
-  local cmd cpath lack=0 ans="" wst=""
-  ui_suspend
-  printf '\n %s%s%s\n\n' "${C_BOLD}" "$(t l_deps)" "${C_RESET}"
-  for cmd in iperf3 jq ping awk timeout curl ssh; do
-    cpath="$(command -v "${cmd}" 2>/dev/null || true)"
-    dep_line "${cmd}" "${cpath}"
-    if [[ -z ${cpath} && ${cmd} != curl && ${cmd} != ssh ]]; then lack=1; fi
+install_all() {
+  NO_INSTALL=0
+  say ""
+  say " ${C_BOLD}Dependencies${C_RESET}"
+  check_deps iperf3 jq ping awk timeout curl
+  local c
+  for c in iperf3 jq ping awk timeout curl; do
+    say "  ${C_GREEN}${G_OK}${C_RESET} ${c}"
   done
-  if command -v wstunnel >/dev/null 2>&1; then
-    wst="$(command -v wstunnel)"
-  elif [[ -x ${CACHE_DIR}/wstunnel ]]; then
-    wst="${CACHE_DIR}/wstunnel"
-  fi
-  dep_line wstunnel "${wst}"
-  printf '\n'
-  if ((lack)); then
-    printf '  %s ' "$(t dep_install)"
-    read -r ans || true
-    if [[ -z ${ans} || ${ans} =~ ^[Yy] ]]; then
-      menu_child_install &
-      wait $! || true
-    fi
+  if ensure_wstunnel; then
+    say "  ${C_GREEN}${G_OK}${C_RESET} wstunnel $(env -u NO_COLOR "${WST_BIN}" --version 2>/dev/null | awk '{ print $NF }')"
   else
-    printf '  %s%s%s\n' "${C_GREEN}" "$(t dep_ok)" "${C_RESET}"
-  fi
-  if [[ -z ${wst} ]]; then
-    printf '\n  %s ' "$(t dep_ws)"
-    ans=""
-    read -r ans || true
-    if [[ ${ans} =~ ^[Yy] ]]; then
-      menu_child_wstunnel &
-      wait $! || true
-    fi
-  fi
-  printf '\n %s%s%s\n' "${C_DIM}" "$(t press_key)" "${C_RESET}"
-  wait_key
-  ui_resume
-}
-
-menu_report() {
-  if [[ -s ${LAST_REPORT} ]]; then
-    ui_pager "${LAST_REPORT}" "$(t res_title)"
-  else
-    ui_notice warn "$(t no_report)"
+    say "  ${C_YELLOW}${G_WARN}${C_RESET} wstunnel not installed (the WebSocket test will be skipped)"
   fi
 }
 
-menu_about() {
-  if ((UI_SIMPLE)); then
-    printf '\nnetshell-bwtest v%s\n%s\n%s\nTelegram: https://t.me/NetShell_IR\nGitHub:   https://github.com/NetShell-IR/netshell-bwtest\nMIT License\n' "${VERSION}" "$(t about_1)" "$(t about_2)"
-    read -r -p "$(t press_key) " _ || true
-    return 0
-  fi
-  FRAME=""
-  ui_header
-  fr ""
-  fr " ${C_BOLD}netshell-bwtest ${C_CYAN}v${VERSION}${C_RESET}"
-  fr ""
-  fr " $(t about_1)"
-  fr " $(t about_2)"
-  fr ""
-  fr " ${C_DIM}Telegram${C_RESET}  https://t.me/NetShell_IR"
-  fr " ${C_DIM}GitHub  ${C_RESET}  https://github.com/NetShell-IR/netshell-bwtest"
-  fr " ${C_DIM}License ${C_RESET}  MIT"
-  fr ""
-  fr " ${C_DIM}$(t press_key)${C_RESET}"
-  fr_flush
-  wait_key
+menu_install() {
+  ui_plain
+  (install_all) || true
+  pause_enter
+}
+
+menu_settings() {
+  MENU_PICK=0
+  while :; do
+    local items=(
+      "1|Profile|${PROFILE}  (quick ~40 s, normal ~70 s, deep ~3 min)"
+      "2|Streams|${PARALLEL:-auto}  (parallel TCP streams)"
+      "3|Main port|${PORT}"
+      "4|WS port|${WS_PORT}"
+      "5|Auto-stop|${TIMEOUT_MIN} min without a test (server)"
+      "0|Back|"
+    )
+    menu_select "Settings" "↑↓ select ${G_DOT} Enter change ${G_DOT} q back" "${items[@]}"
+    case "${MENU_PICK}" in
+      0)
+        case "${PROFILE}" in
+          quick) PROFILE=normal ;;
+          normal) PROFILE=deep ;;
+          *) PROFILE=quick ;;
+        esac
+        ;;
+      1) set_value PARALLEL "Parallel streams (1-32, empty = auto)" 1 32 1 ;;
+      2) set_value PORT "Main port" 1 65535 0 ;;
+      3) set_value WS_PORT "WebSocket port" 1 65535 0 ;;
+      4) set_value TIMEOUT_MIN "Auto-stop minutes (0 = never)" 0 1440 0 ;;
+      *) return 0 ;;
+    esac
+    save_config
+  done
+}
+
+set_value() {
+  local var="$1" prompt="$2" lo="$3" hi="$4" empty_ok="$5" v cur
+  cur="${!var}"
+  ui_plain
+  say ""
+  while :; do
+    ask "${prompt}" "${cur}"
+    v="${ASK_VAL}"
+    if [[ -z ${v} && ${empty_ok} == 1 ]]; then
+      printf -v "${var}" '%s' ""
+      return 0
+    fi
+    if [[ ${v} =~ ^[0-9]+$ ]] && ((10#${v} >= lo && 10#${v} <= hi)); then
+      printf -v "${var}" '%s' "$((10#${v}))"
+      return 0
+    fi
+    say " ${C_RED}${G_BAD}${C_RESET} enter a number from ${lo} to ${hi}"
+  done
 }
 
 run_menu() {
-  ui_theme
-  ui_size
-  if [[ -z ${TERM:-} || ${TERM} == dumb ]] || ui_too_small; then
-    UI_SIMPLE=1
-  fi
-  ui_enter
-  MAIN_SEL=0
+  load_config
+  trap 'ui_plain; exit 0' INT TERM HUP
+  local main_pick=1
   while :; do
-    MENU_SEL="${MAIN_SEL}"
-    MENU_TITLE="ti_main"
-    MENU_VALFN=""
-    MENU_FOOT="foot_main"
-    ui_menu full quick tests target server settings deps report about quit
-    MAIN_SEL="${MENU_SEL}"
+    local items=(
+      "1|Server|run this on the foreign server"
+      "2|Client|test against a server (code or IP)"
+      "3|Settings|"
+      "4|Install|iperf3, jq, wstunnel"
+      "0|Quit|"
+    )
+    MENU_PICK="${main_pick}"
+    menu_select "" "↑↓ select ${G_DOT} Enter open ${G_DOT} 1-4 shortcut ${G_DOT} q quit" "${items[@]}"
+    main_pick="${MENU_PICK}"
     case "${MENU_PICK}" in
-      full) menu_run full ;;
-      quick) menu_run quick ;;
-      tests) menu_tests ;;
-      target) menu_target ;;
-      server) menu_server ;;
-      settings) menu_settings ;;
-      deps) menu_deps ;;
-      report) menu_report ;;
-      about) menu_about ;;
-      *) break ;;
+      0) menu_server ;;
+      1) menu_client ;;
+      2) menu_settings ;;
+      3) menu_install ;;
+      *)
+        ui_plain
+        return 0
+        ;;
+    esac
+    trap 'ui_plain; exit 0' INT TERM HUP
+  done
+}
+
+run_decode() {
+  parse_code "${DECODE_ARG// /}" || die "not a valid connect code"
+  say "host=${C_HOST} main=${C_MAIN} common=${C_COMMON} high=${C_HIGH} ws=${C_WS} token=${C_TOKEN:+set}"
+}
+
+parse_args() {
+  if (($# == 0)); then
+    MODE=menu
+    return 0
+  fi
+  case "$1" in
+    server | client | install | menu)
+      MODE="$1"
+      shift
+      ;;
+    decode)
+      MODE=decode
+      DECODE_ARG="${2:-}"
+      shift
+      if (($# > 0)); then shift; fi
+      ;;
+    -h | --help | help)
+      init_ui
+      usage
+      exit 0
+      ;;
+    -V | --version | version)
+      echo "${PROG} ${VERSION}"
+      exit 0
+      ;;
+    *) die "unknown command: $1 (use server, client, install or no argument for the menu)" ;;
+  esac
+  while (($# > 0)); do
+    case "$1" in
+      --*=*)
+        set -- "${1%%=*}" "${1#*=}" "${@:2}"
+        continue
+        ;;
+      --port)
+        PORT="$(need_val "$@")"
+        shift 2
+        ;;
+      --ws-port)
+        WS_PORT="$(need_val "$@")"
+        shift 2
+        ;;
+      --common-port)
+        COMMON_PORT="$(need_val "$@")"
+        shift 2
+        ;;
+      --high-port)
+        HIGH_PORT="$(need_val "$@")"
+        shift 2
+        ;;
+      --timeout)
+        TIMEOUT_MIN="$(need_val "$@")"
+        shift 2
+        ;;
+      --ip)
+        PUBLIC_IP="$(need_val "$@")"
+        shift 2
+        ;;
+      --no-firewall)
+        NO_FIREWALL=1
+        shift
+        ;;
+      --no-ws)
+        NO_WS=1
+        shift
+        ;;
+      --quick)
+        PROFILE=quick
+        shift
+        ;;
+      --deep)
+        PROFILE=deep
+        shift
+        ;;
+      --normal)
+        PROFILE=normal
+        shift
+        ;;
+      --parallel)
+        PARALLEL="$(need_val "$@")"
+        shift 2
+        ;;
+      --skip)
+        SKIP="$(need_val "$@")"
+        shift 2
+        ;;
+      --compare)
+        COMPARE=1
+        if (($# > 1)) && [[ $2 != -* && -f $2 ]]; then
+          COMPARE_FILE="$2"
+          shift
+        fi
+        shift
+        ;;
+      --report-dir)
+        REPORT_DIR="$(need_val "$@")"
+        shift 2
+        ;;
+      --no-report)
+        NO_REPORT=1
+        shift
+        ;;
+      --wstunnel-binary)
+        WST_BIN="$(need_val "$@")"
+        shift 2
+        ;;
+      --gh-mirror)
+        GH_MIRROR="$(need_val "$@")"
+        GH_MIRROR="${GH_MIRROR%/}/"
+        shift 2
+        ;;
+      --no-install)
+        NO_INSTALL=1
+        shift
+        ;;
+      --no-color)
+        COLOR_MODE=never
+        shift
+        ;;
+      -h | --help)
+        init_ui
+        usage
+        exit 0
+        ;;
+      -*) die "unknown option: $1 (see --help)" ;;
+      *)
+        if [[ ${MODE} == client && -z ${TARGET} ]]; then
+          TARGET="$1"
+          shift
+        else
+          die "unexpected argument: $1"
+        fi
+        ;;
     esac
   done
-  ui_leave
 }
-main() {
-  if (($# == 0)) || [[ ${1:-} == menu || ${1:-} == -* ]]; then
-    load_config
+
+validate_args() {
+  is_port "${PORT}" || die "--port must be 1-65535"
+  is_port "${WS_PORT}" || die "--ws-port must be 1-65535"
+  [[ -z ${COMMON_PORT} ]] || is_port "${COMMON_PORT}" || die "--common-port must be 1-65535"
+  [[ -z ${HIGH_PORT} ]] || is_port "${HIGH_PORT}" || die "--high-port must be 1-65535"
+  is_uint "${TIMEOUT_MIN}" || die "--timeout must be minutes (0 = never)"
+  if [[ -n ${PARALLEL} ]]; then
+    { is_uint "${PARALLEL}" && ((PARALLEL >= 1 && PARALLEL <= 32)); } || die "--parallel must be 1-32"
   fi
+  local s
+  if [[ -n ${SKIP} ]]; then
+    IFS=, read -ra _sk <<<"${SKIP}"
+    for s in "${_sk[@]}"; do
+      [[ ${s} =~ ^(udp|mtu|port|ws)$ ]] || die "--skip accepts udp,mtu,port,ws (got '${s}')"
+    done
+  fi
+  if [[ -n ${PUBLIC_IP} ]]; then
+    host_ok "${PUBLIC_IP}" || die "--ip is not a valid address"
+  fi
+  if [[ ${MODE} == client && -z ${TARGET} ]]; then
+    die "usage: bwtest.sh client <connect-code | server-ip>"
+  fi
+}
+
+main() {
   parse_args "$@"
   validate_args
-  init_colors
-  WORK="$(mktemp -d "${TMPDIR:-/tmp}/bwtest.XXXXXX")"
-  trap cleanup EXIT
-  trap on_signal INT TERM HUP
+  init_ui
   case "${MODE}" in
     server) run_server ;;
-    stop) run_stop ;;
     client) run_client ;;
+    install) install_all ;;
+    decode) run_decode ;;
     menu)
       if [[ ! -t 0 || ! -t 1 ]]; then
-        die "the menu needs an interactive terminal"
+        usage
+        exit 2
       fi
       run_menu
       ;;

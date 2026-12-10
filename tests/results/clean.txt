@@ -1,22 +1,22 @@
- [OK  ] Latency       1.2 ms · min 1.2 ms · jitter 0.1 ms · loss 0.0%
- [OK  ] TCP download  1 flow 956 Mbit/s · 4 flows 956 Mbit/s · ping +7.4 ms
- [OK  ] TCP upload    1 flow 957 Mbit/s · 4 flows 956 Mbit/s · ping +7.3 ms
+ [OK  ] Latency       1.3 ms · min 1.2 ms · jitter 0.1 ms · loss 0.0%
+ [OK  ] TCP download  1 flow 955 Mbit/s · 4 flows 956 Mbit/s · ping +7.3 ms
+ [OK  ] TCP upload    1 flow 957 Mbit/s · 4 flows 956 Mbit/s · ping +7.4 ms
  [OK  ] UDP ladder    clean up to: down ≥860 Mbit/s · up ≥861 Mbit/s · loss at 10M 0.0% / 0.0%
  [OK  ] Path MTU      1500 both ways (no black hole)
- [OK  ] Port shaping  none · TCP 443: 955 Mbit/s vs 47470: 954 Mbit/s · UDP loss 0.0% vs 0.0%
- [OK  ] WebSocket     955 Mbit/s vs 956 Mbit/s raw TCP (download) · tunnel CPU 22%
+ [OK  ] Port shaping  none · TCP 443: 954 Mbit/s vs 32653: 953 Mbit/s · UDP loss 0.0% vs 0.0%
+ [OK  ] WebSocket     955 Mbit/s vs 955 Mbit/s raw TCP (download) · tunnel CPU 24%
 
  Report ─────────────────────────────────────────────────────────
- Server       10.77.0.2 · normal profile · 50 s · 2026-12-10 21:51 +0330
- Latency      1.2 ms (min 1.2) · jitter 0.1 ms · loss 0.0%
- TCP          down 956 Mbit/s · up 957 Mbit/s  (1 stream 956 Mbit/s / 957 Mbit/s)
+ Server       10.77.0.2 · normal profile · 50 s · 2026-12-10 22:03 +0330
+ Latency      1.3 ms (min 1.2) · jitter 0.1 ms · loss 0.0%
+ TCP          down 956 Mbit/s · up 957 Mbit/s  (1 stream 955 Mbit/s / 957 Mbit/s)
  UDP clean    down ≥860 Mbit/s · up ≥861 Mbit/s  (loss < 2%)
  Path MTU     down 1500 · up 1500
- Ports        TCP 443: 955 Mbit/s · 47470: 954 Mbit/s · UDP loss 0.0% / 0.0%
- WebSocket    955 Mbit/s vs 956 Mbit/s raw · CPU 22%
- Bufferbloat  down +7.4 ms · up +7.3 ms under load
-              down: ping 1.2 -> 8.6 ms (25 replies, icmp)
-              up: ping 1.2 -> 8.5 ms (25 replies, icmp)
+ Ports        TCP 443: 954 Mbit/s · 32653: 953 Mbit/s · UDP loss 0.0% / 0.0%
+ WebSocket    955 Mbit/s vs 955 Mbit/s raw · CPU 24%
+ Bufferbloat  down +7.3 ms · up +7.4 ms under load
+              down: ping 1.2 -> 8.5 ms (25 replies, icmp)
+              up: ping 1.2 -> 8.6 ms (25 replies, icmp)
 
  Grades       Gaming A   Streaming A   VPN tunnel A
 

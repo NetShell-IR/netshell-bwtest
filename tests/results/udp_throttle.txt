@@ -1,0 +1,39 @@
+ [OK  ] Latency       40.3 ms · min 40.2 ms · jitter 0.1 ms · loss 0.0%
+ [OK  ] TCP download  1 flow 474 Mbit/s · 4 flows 875 Mbit/s · ping +0.2 ms
+ [WARN] TCP upload    1 flow 458 Mbit/s · 4 flows 946 Mbit/s · ping +3.1 ms
+ [WARN] UDP ladder    clean up to: down 54.0 Mbit/s (throttled) · up 53.0 Mbit/s (throttled) · loss at 10M 0.0% / 0.0%
+ [OK  ] Path MTU      1500 both ways (no black hole)
+ [OK  ] Port shaping  none · TCP 443: 321 Mbit/s vs 50175: 318 Mbit/s · UDP loss 0.0% vs 0.0%
+ [OK  ] WebSocket     316 Mbit/s vs 474 Mbit/s raw TCP (download) · tunnel CPU 6%
+
+ Report ─────────────────────────────────────────────────────────
+ Server       10.77.0.2 · normal profile · 70 s · 2026-12-10 22:04 +0330
+ Latency      40.3 ms (min 40.2) · jitter 0.1 ms · loss 0.0%
+ TCP          down 875 Mbit/s · up 946 Mbit/s  (1 stream 474 Mbit/s / 458 Mbit/s)
+ UDP clean    down 54.0 Mbit/s (throttled) · up 53.0 Mbit/s (throttled)  (loss < 2%)
+              down: at 787 Mbit/s only 58.4 Mbit/s arrive (93% loss)
+              up: at 851 Mbit/s only 57.3 Mbit/s arrive (93% loss)
+ Path MTU     down 1500 · up 1500
+ Ports        TCP 443: 321 Mbit/s · 50175: 318 Mbit/s · UDP loss 0.0% / 0.0%
+ WebSocket    316 Mbit/s vs 474 Mbit/s raw · CPU 6%
+ Bufferbloat  down +0.2 ms · up +3.1 ms under load
+              down: ping 40.2 -> 40.4 ms (25 replies, icmp)
+              up: ping 40.2 -> 43.3 ms (25 replies, icmp)
+
+ Grades       Gaming A   Streaming A   VPN tunnel B
+
+ MTU          path 1500 · WireGuard tunnel MTU 1420
+ MSS clamp    direct path: 1460 (path MTU - 40)
+              inside WireGuard: 1380 (tunnel MTU - 40)
+              iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN \
+                -j TCPMSS --set-mss <value>
+
+ Verdicts
+  ⚠ Per-flow shaping on upload: one TCP flow gets 458 Mbit/s but 4 flows get 946 Mbit/s
+    (x2.07). Use several parallel connections or a UDP transport (confirmed by a repeat).
+  ⚠ UDP is throttled on download: clean only up to 54.0 Mbit/s, but at 787 Mbit/s only 58.4
+    Mbit/s arrive (93% loss, confirmed by a repeat) while TCP reaches 875 Mbit/s. Prefer TCP
+    or WebSocket transports.
+  ⚠ UDP is throttled on upload: clean only up to 53.0 Mbit/s, but at 851 Mbit/s only 57.3
+    Mbit/s arrive (93% loss, confirmed by a repeat) while TCP reaches 946 Mbit/s. Prefer TCP
+    or WebSocket transports.

@@ -2,7 +2,7 @@
 set -euo pipefail
 shopt -s extglob
 
-readonly VERSION="2.0.3"
+readonly VERSION="2.0.4"
 readonly PROG="netshell-bwtest"
 readonly WST_REPO="https://github.com/erebe/wstunnel"
 readonly WST_FALLBACK_VERSION="10.4.4"
@@ -1798,8 +1798,44 @@ udp_ladder() {
       state="limit"
     fi
   fi
-  if [[ ${state} == limit ]] && cmp_num "${tcp}" ge 1000 && cmp_num "${lo}" lt "$(calc "${tcp} * 0.5" 2)" && cmp_num "${hi_loss}" lt 30; then
+  local hostish=0
+  if ((short)); then
+    hostish=1
+  elif cmp_num "${lo}" ge 300; then
+    hostish=1
+  else
+    cap="$(rget host.udp_cap)"
+    if [[ -n ${cap} ]] && cmp_num "${cap}" gt 0 && cmp_num "${lo}" ge "$(calc "${cap} * 0.25" 2)"; then
+      hostish=1
+    fi
+  fi
+  if [[ ${state} == limit ]] && cmp_num "${tcp}" ge 1000 && cmp_num "${lo}" lt "$(calc "${tcp} * 0.5" 2)" && cmp_num "${hi_loss}" lt 30 && ((hostish)); then
     state="hostlimit"
+  fi
+  if [[ ${state} == limit ]] && cmp_num "${tcp}" ge 50 && cmp_num "$(calc "${lo} * 2" 2)" lt "${tcp}" && cmp_num "${hi_loss}" lt 25; then
+    if udp_try "${d}" "${lo}" && cmp_num "${U_LOSS}" le "${limit}"; then
+      local k=0
+      while ((k < 2)); do
+        cand="$(awk -v lo="${lo}" -v hi="${hi}" 'BEGIN { printf "%d", sqrt(lo * hi) }')"
+        if ! cmp_num "${cand}" gt "$(calc "${lo} * 1.1" 2)" || ! cmp_num "${cand}" lt "$(calc "${hi} * 0.95" 2)"; then
+          break
+        fi
+        k=$((k + 1))
+        if udp_try "${d}" "${cand}" && cmp_num "${U_LOSS}" le "${limit}" && ((!U_SHORT)); then
+          lo="${U_EFF}"
+        else
+          break
+        fi
+      done
+      if cmp_num "$(calc "${lo} * 1.4" 2)" ge "${hi}"; then
+        state="full"
+      fi
+    else
+      state="udplimit"
+    fi
+    if [[ ${state} == limit ]]; then
+      state="udplimit"
+    fi
   fi
   rset "udp.${d}.ceiling" "${lo}"
   rset "udp.${d}.upper" "$(awk -v hi="${hi}" -v rc="${hi_recv}" -v l="${hi_loss}" 'BEGIN { u = hi; if (l >= 30 && rc * 1.1 < u) u = rc * 1.1; printf "%d", u }')"
@@ -1843,6 +1879,7 @@ udp_txt() {
     full) printf '%s%s' "${G_GE}" "${c}" ;;
     throttled) printf '%s (throttled)' "$(udp_span "${d}" "${c}")" ;;
     hostlimit) printf '%s (likely iperf3/host limit)' "$(udp_span "${d}" "${c}")" ;;
+    udplimit) printf '%s (UDP limit)' "$(udp_span "${d}" "${c}")" ;;
     limit) udp_span "${d}" "${c}" ;;
     down) printf 'no reply' ;;
     *) printf '%s' "${c}" ;;
@@ -2140,7 +2177,9 @@ test_ws() {
   txt="$(fmt_rate "${w}") vs $(fmt_rate "${raw}") raw TCP (download) ${G_DOT} tunnel CPU $(rget ws.down.cpu 0)%"
   local rr
   rr="$(ratio "${w}" "${raw}")"
-  if cmp_num "${rr}" ge 1.25 || cmp_num "${rr}" le 0.6; then
+  if cmp_num "${rr}" ge 1.25 && ws_tcp_shaped; then
+    st=warn
+  elif cmp_num "${rr}" le 0.6; then
     st=warn
   fi
   step_end "${st}" "${txt}"
@@ -2165,6 +2204,27 @@ test_cc() {
     fi
   done
   step_end ok "upload: bbr $(fmt_rate "$(rget cc.bbr 0)") vs cubic $(fmt_rate "$(rget cc.cubic 0)")"
+}
+
+
+ws_tcp_shaped() {
+  local wsd raw bdp best=0 v
+  wsd="$(rget ws.down 0)"
+  raw="$(rget tcp.down.single 0)"
+  cmp_num "${raw}" gt 0 || return 1
+  cmp_num "$(ratio "${wsd}" "${raw}")" gt 2 || return 1
+  bdp="$(bdp_txt)"
+  cmp_num "${raw}" lt 200 || return 1
+  cmp_num "${raw}" lt "${bdp}" || return 1
+  for v in "$(rget tcp.down.multi 0)" "$(rget "port.down.tcp.${T_COMMON}" 0)" "$(rget "port.down.tcp.${T_HIGH}" 0)"; do
+    if cmp_num "${v}" gt "${best}"; then
+      best="${v}"
+    fi
+  done
+  if cmp_num "${best}" ge "$(calc "${wsd} * 0.8" 2)"; then
+    return 1
+  fi
+  return 0
 }
 
 add_verdict() {
@@ -2247,6 +2307,9 @@ compute_verdicts() {
       hostlimit)
         add_verdict INFO "UDP ceiling on ${w} is likely an iperf3/host UDP limit, not a path problem: clean up to $(udp_span "${d}" "$(fmt_rate "$(rget "udp.${d}.ceiling")")") while TCP reaches $(fmt_rate "$(rget "tcp.${d}.best")"). This is not a throttle."
         ;;
+      udplimit)
+        add_verdict WARN "UDP on ${w} loses packets above ~$(udp_span "${d}" "$(fmt_rate "$(rget "udp.${d}.ceiling")")") while TCP reaches $(fmt_rate "$(rget "tcp.${d}.best")"). This could be UDP policing or congestion; re-test to confirm."
+        ;;
       limit)
         add_verdict INFO "UDP on ${w} is clean up to $(udp_span "${d}" "$(fmt_rate "$(rget "udp.${d}.ceiling")")") and loses packets above that (at $(fmt_rate "$(rget "udp.${d}.fail_rate")") only $(fmt_rate "$(rget "udp.${d}.fail_recv" 0)") arrive); TCP reaches $(fmt_rate "$(rget "tcp.${d}.best")")."
         ;;
@@ -2275,7 +2338,11 @@ compute_verdicts() {
     rr="$(ratio "${wsd}" "${raw}")"
     cpu="$(rget ws.down.cpu 0)"
     if cmp_num "${rr}" ge 1.25 && cmp_num "$(rget udp.down.lowloss 0)" lt 0.5; then
-      add_verdict WARN "WebSocket is faster than raw TCP ($(fmt_rate "${wsd}") vs $(fmt_rate "${raw}")): plain TCP looks shaped, web-like traffic is not. A WS or CDN transport is worth it."
+      if ws_tcp_shaped; then
+        add_verdict WARN "WebSocket is faster than raw TCP ($(fmt_rate "${wsd}") vs $(fmt_rate "${raw}")): plain TCP looks shaped, web-like traffic is not. A WS or CDN transport is worth it."
+      else
+        add_verdict INFO "WebSocket got $(fmt_rate "${wsd}") vs $(fmt_rate "${raw}") for one raw TCP flow, but raw TCP is not genuinely slow here (TCP window / RTT, or other raw TCP measurements are as fast). Not treated as TCP shaping."
+      fi
     elif cmp_num "${rr}" le 0.6; then
       if ((cpu >= 85)); then
         add_verdict WARN "WebSocket is slow ($(fmt_rate "${wsd}") vs $(fmt_rate "${raw}")) and the tunnel uses ${cpu}% CPU: it is CPU-bound."
@@ -2357,7 +2424,7 @@ compute_grades() {
   mtu="$(min_of "$(rget mtu.up 1500)" "$(rget mtu.down 1500)")"
   up="$(rget tcp.up.best 0)"
   down="$(rget tcp.down.best 0)"
-  local shaped=0 pf=0 udpt=0
+  local shaped=0 pf=0 udpt=0 udpl=0
   if [[ $(rget port.shaped 0) == 1 ]]; then shaped=1; fi
   local d
   for d in up down; do
@@ -2366,6 +2433,9 @@ compute_grades() {
     fi
     if udp_throttled "${d}"; then
       udpt=1
+    fi
+    if [[ $(rget "udp.${d}.state") == udplimit ]] && cmp_num "$(rget "udp.${d}.ceiling" 0)" lt 100; then
+      udpl=1
     fi
   done
   local mu=0 md=0 tcpfail=0
@@ -2377,7 +2447,7 @@ compute_grades() {
   for d in up down; do
     has "tcp.${d}.best" || tcpfail=1
   done
-  g="$(awk -v m="${mtu}" -v u="${up}" -v d="${down}" -v sh="${shaped}" -v pf="${pf}" -v ut="${udpt}" -v l="${loss}" -v tf="${tcpfail}" 'BEGIN {
+  g="$(awk -v m="${mtu}" -v u="${up}" -v d="${down}" -v sh="${shaped}" -v pf="${pf}" -v ut="${udpt}" -v l="${loss}" -v tf="${tcpfail}" -v ul="${udpl}" 'BEGIN {
     s = 100
     if (m == 0) s -= 30; else if (tf) s -= 25
     t = (u < d) ? u : d
@@ -2385,6 +2455,7 @@ compute_grades() {
     if (sh) s -= 15
     if (pf) s -= 12
     if (ut) s -= 12
+    if (ul) s -= 10
     if (l >= 3) s -= 20; else if (l >= 1) s -= 10
     if (s < 0) s = 0
     print s }')"
@@ -2910,9 +2981,11 @@ pause_enter() {
 }
 
 ask() {
-  local prompt="$1" def="${2:-}" ans=""
+  local prompt="$1" def="${2:-}" shown="${3:-}" ans=""
   printf '\033[?25h'
-  if [[ -n ${def} ]]; then
+  if [[ -n ${shown} ]]; then
+    printf ' %s %s[%s]%s: ' "${prompt}" "${C_DIM}" "${shown}" "${C_RESET}" >&2
+  elif [[ -n ${def} ]]; then
     printf ' %s %s[%s]%s: ' "${prompt}" "${C_DIM}" "${def}" "${C_RESET}" >&2
   else
     printf ' %s: ' "${prompt}" >&2
@@ -2931,10 +3004,32 @@ menu_client() {
   say ""
   say " ${C_BOLD}Client${C_RESET}  ${C_DIM}paste the connect code from the server, or just its IP${C_RESET}"
   say ""
-  local t
-  ask "Code or IP" "${LAST_TARGET}"
+  local t lip="" lport=""
+  if [[ -n ${LAST_TARGET} ]]; then
+    if parse_code "${LAST_TARGET}" 2>/dev/null; then
+      lip="${C_HOST}"
+      lport="${C_MAIN}"
+    else
+      lip="${LAST_TARGET}"
+      lport="${PORT}"
+    fi
+  fi
+  if [[ -n ${lip} ]]; then
+    ask "Code or IP" "" "last: ${lip}"
+  else
+    ask "Code or IP" ""
+  fi
   t="${ASK_VAL}"
   t="${t//[[:space:]]/}"
+  if [[ -z ${t} && -n ${lip} ]]; then
+    if port_open "${lip}" "${lport}" 3; then
+      t="${LAST_TARGET}"
+      say " ${C_DIM}using the last server ${lip} (still reachable)${C_RESET}"
+    else
+      t="${lip}"
+      say " ${C_DIM}the last server ${lip} did not answer on port ${lport}; using ${lip} with the default ports${C_RESET}"
+    fi
+  fi
   if [[ -z ${t} ]]; then
     return 0
   fi

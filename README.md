@@ -23,7 +23,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/NetShell-IR/netshell-bwtest/ma
 It prints the connect code:
 
 ```
- netshell-bwtest 2.0.3 · server · @NetShell_IR
+ netshell-bwtest 2.0.4 · server · @NetShell_IR
  ────────────────────────────────────────────────────────────
   IP         10.77.0.2
   Ports      5201 main · 443 common · 42162 high  (tcp+udp)
@@ -53,7 +53,7 @@ You can also run it with no arguments for a small menu (Server / Client / Settin
 ## What you see while it runs
 
 ```
- netshell-bwtest 2.0.3 · client → 10.77.0.2 · normal profile · @NetShell_IR
+ netshell-bwtest 2.0.4 · client → 10.77.0.2 · normal profile · @NetShell_IR
 
  ✓ Latency       40.4 ms · jitter 0.2 ms · loss 0.0%
  ⚠ TCP download  1 stream 354 Mbit/s · 4 streams 728 Mbit/s · ping +1.3 ms under load
@@ -117,6 +117,12 @@ This report is from a real run in the test lab: a 40 ms RTT, 1 Gbit/s path where
 - Server and client live lines never wrap: compact server line, cursor hidden and autowrap off while live, width refreshed on terminal resize.
 - Clear MSS clamp values for direct and WireGuard-tunnel traffic.
 - Rates of 1000 Mbit/s and more are shown in Gbit/s. Streaming grade no longer punishes a fast link for normal second-to-second variation.
+
+## What changed in 2.0.4
+
+- The "likely iperf3/host UDP limit" label is used only when the UDP ceiling is high (300 Mbit/s or more, or at least 25% of the local loopback UDP capacity) or the sender could not reach its target. At low ceilings, a UDP ceiling far below TCP with mild loss (<25%) is re-probed once. If it is lossy again it is a plain ⚠ "UDP limit" ("could be UDP policing or congestion, re-test to confirm"), which costs at most one VPN grade step and only if the ceiling is under 100 Mbit/s. If the re-probe is clean, the refinement continues.
+- "WebSocket is faster than raw TCP, plain TCP looks shaped" is now a warning only when one raw TCP flow is genuinely slow (under 200 Mbit/s and below the TCP window / RTT expectation), WebSocket is more than 2x faster, and no other raw TCP measurement (multi-flow or the port test) reaches 80% of the WebSocket speed. Otherwise it is an info line.
+- The client menu prompt shows only the last server IP, e.g. `Code or IP [last: 46.224.48.89]`. Pressing Enter reuses the last connect code if that server still answers, otherwise it uses the IP with the default ports.
 
 ## What changed in 2.0.3
 
@@ -187,7 +193,7 @@ With a plain IP, the client uses ports 5201 and 8080 (or `--port` / `--ws-port`)
 ## Menu
 
 ```
- netshell-bwtest 2.0.3 · @NetShell_IR
+ netshell-bwtest 2.0.4 · @NetShell_IR
 
    1  Server       run this on the foreign server
  ▸ 2  Client       test against a server (code or IP)

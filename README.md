@@ -23,7 +23,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/NetShell-IR/netshell-bwtest/ma
 It prints the connect code:
 
 ```
- netshell-bwtest 2.0.1 · server · @NetShell_IR
+ netshell-bwtest 2.0.2 · server · @NetShell_IR
  ────────────────────────────────────────────────────────────
   IP         10.77.0.2
   Ports      5201 main · 443 common · 42162 high  (tcp+udp)
@@ -53,7 +53,7 @@ You can also run it with no arguments for a small menu (Server / Client / Settin
 ## What you see while it runs
 
 ```
- netshell-bwtest 2.0.1 · client → 10.77.0.2 · normal profile · @NetShell_IR
+ netshell-bwtest 2.0.2 · client → 10.77.0.2 · normal profile · @NetShell_IR
 
  ✓ Latency       40.4 ms · jitter 0.2 ms · loss 0.0%
  ⚠ TCP download  1 stream 354 Mbit/s · 4 streams 728 Mbit/s · ping +1.3 ms under load
@@ -110,14 +110,23 @@ This report is from a real run in the test lab: a 40 ms RTT, 1 Gbit/s path where
     or WebSocket transports.
 ```
 
-## What changed in 2.0.1
-
+@@
 - Adaptive UDP ladder with refinement, actual received rate at the lossy step, sender-shortfall and host-capacity checks, and a repeat before any "throttled" verdict.
 - Bufferbloat shows the measured ping before and after load and the reply count. It falls back to TCP-connect timing if ICMP is rate limited, and prints n/a when there is no data.
 - Proper word wrap for verdicts (visible width, hanging indent).
 - Server and client live lines never wrap: compact server line, cursor hidden and autowrap off while live, width refreshed on terminal resize.
 - Clear MSS clamp values for direct and WireGuard-tunnel traffic.
 - Rates of 1000 Mbit/s and more are shown in Gbit/s. Streaming grade no longer punishes a fast link for normal second-to-second variation.
+
+## What changed in 2.0.2
+
+- The "Best transport" lines are gone from the report.
+- Per-flow shaping is flagged only when one flow is genuinely slow: under 200 Mbit/s, or below what a 4 MB TCP window allows at the measured RTT, and the multi-flow result is more than 2x higher. Otherwise it is an info line ("TCP window / RTT behaviour").
+- Port shaping needs a big gap: the slower port must be under half the faster one, and under 200 Mbit/s or under 30% of the faster one. The per-port UDP probe runs at half the clean UDP ceiling (5-100 Mbit/s) and only flags one clean port (<2% loss) against one clearly lossy one (>10%).
+- An MTU black hole that does not stall TCP is a warning with the fix, and no longer lowers the VPN grade. It costs at most one grade step only if TCP itself fails.
+- At TCP speeds of 1 Gbit/s and more, a much lower UDP ceiling with under 30% loss is labelled "likely iperf3/host UDP limit".
+- wstunnel: if GitHub fails, the client tries GitHub mirrors, then downloads the binary from the bwtest server. The server runs a short-lived file server on a separate random port, only under the session token path, and only for the matching CPU architecture. The download is checked for ELF header, size and that it runs.
+- Shorter live step summaries ("1 flow ... · 4 flows ... · ping +x ms") so they fit about 70 columns.
 
 ## Tests
 
@@ -173,7 +182,7 @@ With a plain IP, the client uses ports 5201 and 8080 (or `--port` / `--ws-port`)
 ## Menu
 
 ```
- netshell-bwtest 2.0.1 · @NetShell_IR
+ netshell-bwtest 2.0.2 · @NetShell_IR
 
    1  Server       run this on the foreign server
  ▸ 2  Client       test against a server (code or IP)

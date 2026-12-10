@@ -1,28 +1,25 @@
- [OK  ] Latency       40.4 ms · jitter 0.2 ms · loss 0.0%
- [WARN] TCP download  1 stream 8.13 Mbit/s · 4 streams 40.1 Mbit/s · ping +0.0 ms under load
- [WARN] TCP upload    1 stream 8.30 Mbit/s · 4 streams 42.8 Mbit/s · ping +0.0 ms under load
- [OK  ] UDP ladder    clean up to: down ≥36.0 Mbit/s · up ≥38.0 Mbit/s · loss at 10M 0.0% / 0.0%
+ [OK  ] Latency       40.4 ms · jitter 0.1 ms · loss 0.0%
+ [WARN] TCP download  1 flow 8.39 Mbit/s · 4 flows 39.3 Mbit/s · ping +0.1 ms
+ [WARN] TCP upload    1 flow 8.31 Mbit/s · 4 flows 37.6 Mbit/s · ping +0.0 ms
+ [OK  ] UDP ladder    clean up to: down ≥35.0 Mbit/s · up ≥33.0 Mbit/s · loss at 10M 0.0% / 0.0%
  [OK  ] Path MTU      1500 both ways (no black hole)
- [OK  ] Port shaping  none · TCP 443: 8.74 Mbit/s vs 53113: 8.04 Mbit/s · UDP loss 0.0% vs 0.0%
- [WARN] WebSocket     12.1 Mbit/s vs 8.13 Mbit/s raw TCP (download) · tunnel CPU 0%
+ [OK  ] Port shaping  none · TCP 443: 10.5 Mbit/s vs 56523: 8.39 Mbit/s · UDP loss 0.0% vs 0.0%
+ [OK  ] WebSocket     8.12 Mbit/s vs 8.39 Mbit/s raw TCP (download) · tunnel CPU 0%
 
  Report ─────────────────────────────────────────────────────────
- Server       10.77.0.2 · normal profile · 52 s · 2026-12-10 21:04 +0330
- Latency      40.4 ms · jitter 0.2 ms · loss 0.0%
- TCP          down 40.1 Mbit/s · up 42.8 Mbit/s  (1 stream 8.13 Mbit/s / 8.30 Mbit/s)
- UDP clean    down ≥36.0 Mbit/s · up ≥38.0 Mbit/s  (loss < 2%)
+ Server       10.77.0.2 · normal profile · 52 s · 2026-12-10 21:32 +0330
+ Latency      40.4 ms · jitter 0.1 ms · loss 0.0%
+ TCP          down 39.3 Mbit/s · up 37.6 Mbit/s  (1 stream 8.39 Mbit/s / 8.31 Mbit/s)
+ UDP clean    down ≥35.0 Mbit/s · up ≥33.0 Mbit/s  (loss < 2%)
  Path MTU     down 1500 · up 1500
- Ports        TCP 443: 8.74 Mbit/s · 53113: 8.04 Mbit/s · UDP loss 0.0% / 0.0%
- WebSocket    12.1 Mbit/s vs 8.13 Mbit/s raw · CPU 0%
- Bufferbloat  down +0.0 ms · up +0.0 ms under load
-              down: ping 40.4 -> 40.4 ms (25 replies, icmp)
+ Ports        TCP 443: 10.5 Mbit/s · 56523: 8.39 Mbit/s · UDP loss 0.0% / 0.0%
+ WebSocket    8.12 Mbit/s vs 8.39 Mbit/s raw · CPU 0%
+ Bufferbloat  down +0.1 ms · up +0.0 ms under load
+              down: ping 40.4 -> 40.5 ms (25 replies, icmp)
               up: ping 40.4 -> 40.3 ms (25 replies, icmp)
 
  Grades       Gaming A   Streaming A   VPN tunnel B
 
- Best         UDP: WireGuard / Hysteria2
-              UDP is clean and not throttled on this path
-              one flow is limited: use multiple connections (no single-stream mux)
  MTU          path 1500 · WireGuard tunnel MTU 1420
  MSS clamp    direct path: 1460 (path MTU - 40)
               inside WireGuard: 1380 (tunnel MTU - 40)
@@ -30,9 +27,7 @@
                 -j TCPMSS --set-mss <value>
 
  Verdicts
-  ⚠ Per-flow shaping on download: one TCP flow gets 8.13 Mbit/s but 4 flows get 40.1 Mbit/s
-    (x4.93). Use several parallel connections or a UDP transport.
-  ⚠ Per-flow shaping on upload: one TCP flow gets 8.30 Mbit/s but 4 flows get 42.8 Mbit/s
-    (x5.16). Use several parallel connections or a UDP transport.
-  ⚠ WebSocket is faster than raw TCP (12.1 Mbit/s vs 8.13 Mbit/s): plain TCP looks shaped,
-    web-like traffic is not. A WS or CDN transport is worth it.
+  ⚠ Per-flow shaping on download: one TCP flow gets 8.39 Mbit/s but 4 flows get 39.3 Mbit/s
+    (x4.68). Use several parallel connections or a UDP transport.
+  ⚠ Per-flow shaping on upload: one TCP flow gets 8.31 Mbit/s but 4 flows get 37.6 Mbit/s
+    (x4.52). Use several parallel connections or a UDP transport.

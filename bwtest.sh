@@ -2,7 +2,7 @@
 set -euo pipefail
 shopt -s extglob
 
-readonly VERSION="2.0.1"
+readonly VERSION="2.0.2"
 readonly PROG="netshell-bwtest"
 readonly WST_REPO="https://github.com/erebe/wstunnel"
 readonly WST_FALLBACK_VERSION="10.4.4"
@@ -440,15 +440,25 @@ wst_download() {
     tag="v${WST_FALLBACK_VERSION}"
   fi
   ver="${tag#v}"
-  url="${GH_MIRROR}${WST_REPO}/releases/download/${tag}/wstunnel_${ver}_linux_${arch}.tar.gz"
+  url="${WST_REPO}/releases/download/${tag}/wstunnel_${ver}_linux_${arch}.tar.gz"
   log "downloading wstunnel ${tag} (${arch}), gives up after 20 s without progress"
-  if ! curl -fL --connect-timeout 10 --max-time 300 --speed-limit 1024 --speed-time 20 --retry 1 \
-    --progress-bar -o "${tmp}/wst.tgz" "${url}"; then
+  local got=0 mirror
+  local -a mirrors=("${GH_MIRROR}")
+  if [[ -z ${GH_MIRROR} ]]; then
+    mirrors=("" "https://ghfast.top/" "https://gh-proxy.com/" "https://ghproxy.net/")
+  fi
+  for mirror in "${mirrors[@]}"; do
+    if curl -fsSL --connect-timeout 8 --max-time 180 --speed-limit 1024 --speed-time 15 \
+      --progress-bar -o "${tmp}/wst.tgz" "${mirror}${url}"; then
+      got=1
+      break
+    fi
+  done
+  if ((!got)); then
     rm -rf "${tmp}"
-    warn "wstunnel download failed (use --wstunnel-binary PATH or --gh-mirror URL)"
     return 1
   fi
-  sums="$(curl -fsSL --connect-timeout 8 --max-time 15 "${GH_MIRROR}${WST_REPO}/releases/download/${tag}/checksums.txt" 2>/dev/null || true)"
+  sums="$(curl -fsSL --connect-timeout 8 --max-time 15 "${mirror}${WST_REPO}/releases/download/${tag}/checksums.txt" 2>/dev/null || true)"
   if [[ -n ${sums} ]] && command -v sha256sum >/dev/null 2>&1; then
     want_sum="$(awk -v f="wstunnel_${ver}_linux_${arch}.tar.gz" '$2 == f { print $1 }' <<<"${sums}")"
     got_sum="$(sha256sum "${tmp}/wst.tgz" | awk '{ print $1 }')"
@@ -490,7 +500,10 @@ ensure_wstunnel() {
   elif ((NO_INSTALL)); then
     return 1
   else
-    wst_download || return 1
+    if ! wst_download && ! wst_from_server; then
+      warn "wstunnel download failed from GitHub and its mirrors and from the bwtest server (use --wstunnel-binary PATH)"
+      return 1
+    fi
   fi
   if ! env -u NO_COLOR "${WST_BIN}" --version >/dev/null 2>&1; then
     warn "wstunnel does not run on this system: ${WST_BIN}"
@@ -498,6 +511,57 @@ ensure_wstunnel() {
     return 1
   fi
   return 0
+}
+
+start_file_server() {
+  local token="$1" arch dir
+  FILE_PORT=0
+  command -v python3 >/dev/null 2>&1 || return 0
+  [[ -n ${WST_BIN} && -f ${WST_BIN} ]] || return 0
+  arch="$(wst_arch)" || return 0
+  dir="${WORK}/share/${token}"
+  mkdir -p "${dir}" || return 0
+  cp -f "${WST_BIN}" "${dir}/wstunnel_${arch}" || return 0
+  local fp
+  fp="$(random_port)"
+  ( cd "${WORK}/share" && exec python3 -m http.server "${fp}" --bind 0.0.0.0 ) >/dev/null 2>&1 &
+  FILE_PID=$!
+  BG_PIDS+=("${FILE_PID}")
+  if wait_listen "${fp}" 15; then
+    FILE_PORT="${fp}"
+  else
+    kill_tree "${FILE_PID}"
+  fi
+}
+
+wst_from_server() {
+  local arch tmp size
+  ((T_FILE > 0)) || return 1
+  [[ -n ${T_TOKEN} ]] || return 1
+  command -v curl >/dev/null 2>&1 || return 1
+  arch="$(wst_arch)" || return 1
+  mkdir -p "${CACHE_DIR}"
+  tmp="$(mktemp -d "${CACHE_DIR}/sv.XXXXXX")"
+  log "GitHub unreachable, fetching wstunnel from the bwtest server (${T_HOST}:${T_FILE})"
+  if ! curl -fsS --connect-timeout 8 --max-time 120 --speed-limit 1024 --speed-time 20 --progress-bar \
+    -o "${tmp}/wstunnel" "http://${T_HOST}:${T_FILE}/${T_TOKEN}/wstunnel_${arch}"; then
+    rm -rf "${tmp}"
+    return 1
+  fi
+  size="$(stat -c %s "${tmp}/wstunnel" 2>/dev/null || echo 0)"
+  if ((size < 1000000)) || ! head -c 4 "${tmp}/wstunnel" | grep -q 'ELF'; then
+    rm -rf "${tmp}"
+    return 1
+  fi
+  chmod +x "${tmp}/wstunnel"
+  if ! env -u NO_COLOR "${tmp}/wstunnel" --version >/dev/null 2>&1; then
+    rm -rf "${tmp}"
+    return 1
+  fi
+  mv -f "${tmp}/wstunnel" "${CACHE_DIR}/wstunnel"
+  rm -rf "${tmp}"
+  WST_BIN="${CACHE_DIR}/wstunnel"
+  log "wstunnel received from the server (${size} bytes)"
 }
 
 port_listening() {
@@ -558,7 +622,7 @@ b64url_dec() {
 }
 
 make_code() {
-  b64url_enc "2,$1,$2,$3,$4,$5,$6" | sed "s|^|${CODE_PREFIX}|"
+  b64url_enc "2,$1,$2,$3,$4,$5,$6,${7:-0}" | sed "s|^|${CODE_PREFIX}|"
 }
 
 parse_code() {
@@ -567,7 +631,12 @@ parse_code() {
   [[ ${body} =~ ^[A-Za-z0-9_-]+$ ]] || return 1
   dec="$(b64url_dec "${body}")" || return 1
   IFS=, read -ra f <<<"${dec}"
-  ((${#f[@]} == 7)) || return 1
+  ((${#f[@]} == 7 || ${#f[@]} == 8)) || return 1
+  C_FILE=0
+  if ((${#f[@]} == 8)); then
+    [[ ${f[7]} == 0 ]] || is_port "${f[7]}" || return 1
+    C_FILE="${f[7]}"
+  fi
   [[ ${f[0]} == 2 ]] || return 1
   host_ok "${f[1]}" || return 1
   is_port "${f[2]}" && is_port "${f[3]}" && is_port "${f[4]}" || return 1
@@ -838,6 +907,7 @@ run_server() {
   local token
   token="$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom 2>/dev/null | head -c 12 || true)"
   [[ -n ${token} ]] || token="t$$${RANDOM}"
+  FILE_PORT=0
   if ((NO_WS)); then
     WS_PORT=0
   else
@@ -858,6 +928,7 @@ run_server() {
       warn "WebSocket test disabled (no wstunnel)"
       WS_PORT=0
     fi
+    start_file_server "${token}"
   fi
   FW_NOTE="no active firewall found"
   if ((NO_FIREWALL)); then
@@ -870,6 +941,9 @@ run_server() {
       if [[ ${WS_PORT} != 0 ]]; then
         open+=("${WS_PORT}/tcp")
       fi
+      if [[ ${FILE_PORT} != 0 ]]; then
+        open+=("${FILE_PORT}/tcp")
+      fi
       fw_open "${kind}" "${open[@]}"
       FW_NOTE="${kind}: opened ${#FW_RULES[@]} temporary rule(s), removed on exit"
     fi
@@ -878,7 +952,7 @@ run_server() {
     PUBLIC_IP="$(detect_ip)"
   fi
   local code
-  code="$(make_code "${PUBLIC_IP}" "${PORT}" "${COMMON_PORT}" "${HIGH_PORT}" "${WS_PORT}" "${token}")"
+  code="$(make_code "${PUBLIC_IP}" "${PORT}" "${COMMON_PORT}" "${HIGH_PORT}" "${WS_PORT}" "${token}" "${FILE_PORT}")"
   server_panel "${code}"
   server_loop
 }
@@ -1483,16 +1557,16 @@ test_tcp() {
   fi
   rset "tcp.${d}.best" "$(max_of "${single:-0}" "${multi:-0}")"
   local txt
-  txt="1 stream $(fmt_rate "${single:-0}") ${G_DOT} ${PAR} streams $(fmt_rate "${multi:-0}")"
+  txt="1 flow $(fmt_rate "${single:-0}") ${G_DOT} ${PAR} flows $(fmt_rate "${multi:-0}")"
   if has "bloat.${d}.inc"; then
-    txt+=" ${G_DOT} ping +$(rget "bloat.${d}.inc") ms under load"
+    txt+=" ${G_DOT} ping +$(rget "bloat.${d}.inc") ms"
     if cmp_num "$(rget "bloat.${d}.inc")" ge 30; then
       st=warn
     fi
   elif has "bloat.${d}.na"; then
     txt+=" ${G_DOT} ping n/a under load"
   fi
-  if [[ -n ${single} && -n ${multi} ]] && cmp_num "$(ratio "${multi}" "${single}")" ge 2; then
+  if [[ -n ${single} && -n ${multi} ]] && perflow_real "${single}" "${multi}"; then
     st=warn
   fi
   step_end "${st}" "${txt}"
@@ -1681,6 +1755,9 @@ udp_ladder() {
       state="limit"
     fi
   fi
+  if [[ ${state} == limit ]] && cmp_num "${tcp}" ge 1000 && cmp_num "${lo}" lt "$(calc "${tcp} * 0.5" 2)" && cmp_num "${hi_loss}" lt 30; then
+    state="hostlimit"
+  fi
   rset "udp.${d}.ceiling" "${lo}"
   rset "udp.${d}.upper" "$(awk -v hi="${hi}" -v rc="${hi_recv}" -v l="${hi_loss}" 'BEGIN { u = hi; if (l >= 30 && rc * 1.1 < u) u = rc * 1.1; printf "%d", u }')"
   if ((lossy)); then
@@ -1722,7 +1799,7 @@ udp_txt() {
   case "${st}" in
     full) printf '%s%s' "${G_GE}" "${c}" ;;
     throttled) printf '%s (throttled)' "$(udp_span "${d}" "${c}")" ;;
-    hostlimit) printf '%s (test host limit)' "$(udp_span "${d}" "${c}")" ;;
+    hostlimit) printf '%s (likely iperf3/host limit)' "$(udp_span "${d}" "${c}")" ;;
     limit) udp_span "${d}" "${c}" ;;
     down) printf 'no reply' ;;
     *) printf '%s' "${c}" ;;
@@ -1836,11 +1913,7 @@ port_pair_tcp() {
 port_pair_udp() {
   local d="$1" ra=() rate p
   mapfile -t ra < <(rev_arg "${d}")
-  rate="$(rget "udp.${d}.ceiling" 0)"
-  if ((rate <= 0)); then
-    rate=10
-  fi
-  rate="$(min_of "${rate}" 100)"
+  rate="$(awk -v c="$(rget "udp.${d}.ceiling" 0)" 'BEGIN { r = int(c / 2); if (r > 100) r = 100; if (r < 5) r = 5; print r }')"
   for p in "${T_COMMON}" "${T_HIGH}"; do
     step_phase "UDP $(dir_word "${d}") ${rate} Mbit/s on port ${p}"
     if ipf "${T_HOST}" "${p}" 2 udp 1 -u -b "${rate}M" -l 1200 ${ra[@]+"${ra[@]}"} ||
@@ -1908,8 +1981,7 @@ test_port() {
     if has "port.${d}.udp.${T_COMMON}"; then
       lc="$(rget "port.${d}.udp.${T_COMMON}")"
       lh="$(rget "port.${d}.udp.${T_HIGH}")"
-      r="$(awk -v a="${lc}" -v b="${lh}" 'BEGIN { d = a - b; if (d < 0) d = -d; print (d >= 5) ? 1 : 0 }')"
-      if ((r)); then
+      if udp_port_differs "${lc}" "${lh}"; then
         found=1
         rset "port.${d}.udp_shaped" 1
       fi
@@ -1933,11 +2005,34 @@ test_port() {
 }
 
 port_differs() {
-  local need=1.5
-  if cmp_num "$(max_of "$(rget udp.down.lowloss 0)" "$(rget udp.up.lowloss 0)")" ge 0.5; then
-    need=2.5
-  fi
-  awk -v a="$1" -v b="$2" -v need="${need}" 'BEGIN { hi = (a > b) ? a : b; lo = (a > b) ? b : a; exit !(hi - lo >= 3 && (lo <= 0 || hi / lo >= need)) }'
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    hi = (a > b) ? a : b
+    lo = (a > b) ? b : a
+    if (hi <= 0 || lo * 2 >= hi) exit 1
+    if (lo < 200 || lo * 10 < hi * 3) exit 0
+    exit 1
+  }'
+}
+
+udp_port_differs() {
+  awk -v a="$1" -v b="$2" 'BEGIN { lo = (a < b) ? a : b; hi = (a < b) ? b : a; exit !(lo < 2 && hi > 10) }'
+}
+
+perflow_real() {
+  local s="$1" m="$2" rtt bdp
+  cmp_num "${s}" gt 0 || return 1
+  cmp_num "$(ratio "${m}" "${s}")" gt 2 || return 1
+  cmp_num "$(calc "${m} - ${s}" 1)" ge 5 || return 1
+  cmp_num "${s}" lt 200 && return 0
+  rtt="$(rget lat.avg 0)"
+  bdp="$(awk -v r="${rtt}" 'BEGIN { if (r <= 0) r = 1; printf "%.0f", 33554 / r }')"
+  cmp_num "${s}" lt "${bdp}"
+}
+
+bdp_txt() {
+  local rtt
+  rtt="$(rget lat.avg 0)"
+  awk -v r="${rtt}" 'BEGIN { if (r <= 0) r = 1; printf "%.0f", 33554 / r }'
 }
 
 proc_ticks() {
@@ -2069,8 +2164,10 @@ compute_verdicts() {
     if cmp_num "${s}" gt 0 && cmp_num "$(ratio "${m}" "${s}")" ge 2 && cmp_num "$(calc "${m} - ${s}" 1)" ge 5; then
       if cmp_num "$(rget "udp.${d}.lowloss" 0)" ge 0.5; then
         add_verdict WARN "Each TCP flow is limited by packet loss on ${w} (1 stream $(fmt_rate "${s}") vs ${PAR} streams $(fmt_rate "${m}"), UDP loss $(calc "$(rget "udp.${d}.lowloss" 0)" 1)%). Fix the loss first; BBR helps meanwhile."
-      else
+      elif perflow_real "${s}" "${m}"; then
         add_verdict WARN "Per-flow shaping on ${w}: one TCP flow gets $(fmt_rate "${s}") but ${PAR} flows get $(fmt_rate "${m}") (x$(ratio "${m}" "${s}")). Use several parallel connections or a UDP transport."
+      else
+        add_verdict INFO "One TCP flow on ${w} gets $(fmt_rate "${s}") vs $(fmt_rate "${m}") with ${PAR} flows (x$(ratio "${m}" "${s}")), but one flow is not slow here (a 4 MB TCP window at $(calc "$(rget lat.avg 0)" 0) ms RTT allows about $(fmt_rate "$(bdp_txt)")). This is TCP window / RTT behaviour, not per-flow shaping."
       fi
     fi
   done
@@ -2081,7 +2178,11 @@ compute_verdicts() {
     if ((mtu > 0 && mtu < 1500)); then
       pay="$(rget "mtu.${d}.payload" 0)"
       mss=$((mtu - 40))
+      if cmp_num "$(rget "tcp.${d}.best" 0)" gt 0 && ((mtu >= 1400)); then
+        add_verdict WARN "MTU black hole on ${w}: packets bigger than ${mtu} B are silently dropped (UDP payload ${pay} B passes, $((pay + 1)) B does not). Direct path: clamp TCP MSS to ${mss}. Inside a WireGuard tunnel: MTU $((mtu - 80)) and MSS $((mtu - 120))."
+      else
       add_verdict BAD "MTU black hole on ${w}: packets bigger than ${mtu} B are silently dropped (UDP payload ${pay} B passes, $((pay + 1)) B does not). Direct path: clamp TCP MSS to ${mss}. Inside a WireGuard tunnel: MTU $((mtu - 80)) and MSS $((mtu - 120))."
+      fi
     elif ((mtu == 0)); then
       add_verdict WARN "Could not measure the ${w} path MTU (even small UDP packets are lost)."
     fi
@@ -2101,7 +2202,7 @@ compute_verdicts() {
         add_verdict WARN "UDP is throttled on ${w}: clean only up to $(udp_span "${d}" "$(fmt_rate "$(rget "udp.${d}.ceiling")")"), but at $(fmt_rate "$(rget "udp.${d}.fail_rate")") only $(fmt_rate "$(rget "udp.${d}.fail_recv" 0)") arrive ($(calc "$(rget "udp.${d}.fail_loss" 0)" 0)% loss, confirmed by a repeat) while TCP reaches $(fmt_rate "$(rget "tcp.${d}.best")"). Prefer TCP or WebSocket transports."
         ;;
       hostlimit)
-        add_verdict INFO "UDP ceiling on ${w} is limited by the test hosts (CPU or socket buffers), not proven to be the network: clean up to $(udp_span "${d}" "$(fmt_rate "$(rget "udp.${d}.ceiling")")"). This is not a throttle. Use --deep or a stronger host to test higher."
+        add_verdict INFO "UDP ceiling on ${w} is likely an iperf3/host UDP limit, not a path problem: clean up to $(udp_span "${d}" "$(fmt_rate "$(rget "udp.${d}.ceiling")")") while TCP reaches $(fmt_rate "$(rget "tcp.${d}.best")"). This is not a throttle."
         ;;
       limit)
         add_verdict INFO "UDP on ${w} is clean up to $(udp_span "${d}" "$(fmt_rate "$(rget "udp.${d}.ceiling")")") and loses packets above that (at $(fmt_rate "$(rget "udp.${d}.fail_rate")") only $(fmt_rate "$(rget "udp.${d}.fail_recv" 0)") arrive); TCP reaches $(fmt_rate "$(rget "tcp.${d}.best")")."
@@ -2161,7 +2262,18 @@ compute_verdicts() {
     fi
   done
   if ((!bad)); then
-    add_verdict OK "No problems found: the path looks healthy."
+    local fix=0 d
+    for d in up down; do
+      mtu="$(rget "mtu.${d}" 1500)"
+      if ((mtu > 0 && mtu < 1500)); then
+        fix=1
+      fi
+    done
+    if ((fix)); then
+      add_verdict OK "No other problems found: apply the MTU/MSS fix above and the path is fine."
+    else
+      add_verdict OK "No problems found: the path looks healthy."
+    fi
   fi
 }
 
@@ -2206,16 +2318,25 @@ compute_grades() {
   if [[ $(rget port.shaped 0) == 1 ]]; then shaped=1; fi
   local d
   for d in up down; do
-    if cmp_num "$(rget "tcp.${d}.single" 0)" gt 0 && cmp_num "$(ratio "$(rget "tcp.${d}.multi" 0)" "$(rget "tcp.${d}.single" 0)")" ge 2; then
+    if perflow_real "$(rget "tcp.${d}.single" 0)" "$(rget "tcp.${d}.multi" 0)"; then
       pf=1
     fi
     if udp_throttled "${d}"; then
       udpt=1
     fi
   done
-  g="$(awk -v m="${mtu}" -v u="${up}" -v d="${down}" -v sh="${shaped}" -v pf="${pf}" -v ut="${udpt}" -v l="${loss}" 'BEGIN {
+  local mu=0 md=0 tcpfail=0
+  mu="$(rget mtu.up 1500)"
+  md="$(rget mtu.down 1500)"
+  if ((mu < 1400 || md < 1400)); then
+    tcpfail=1
+  fi
+  for d in up down; do
+    has "tcp.${d}.best" || tcpfail=1
+  done
+  g="$(awk -v m="${mtu}" -v u="${up}" -v d="${down}" -v sh="${shaped}" -v pf="${pf}" -v ut="${udpt}" -v l="${loss}" -v tf="${tcpfail}" 'BEGIN {
     s = 100
-    if (m == 0) s -= 30; else if (m < 1400) s -= 25; else if (m < 1500) s -= 12
+    if (m == 0) s -= 30; else if (tf) s -= 25
     t = (u < d) ? u : d
     if (t < 2) s -= 50; else if (t < 5) s -= 35; else if (t < 10) s -= 22; else if (t < 20) s -= 12; else if (t < 50) s -= 4
     if (sh) s -= 15
@@ -2474,6 +2595,7 @@ resolve_target() {
     T_HIGH="${C_HIGH}"
     T_WS="${C_WS}"
     T_TOKEN="${C_TOKEN}"
+    T_FILE="${C_FILE}"
   else
     host_ok "${t}" || die "not a connect code or an IP/hostname: ${t}"
     T_HOST="${t}"
@@ -2482,6 +2604,8 @@ resolve_target() {
     T_HIGH="${PORT}"
     T_WS="${WS_PORT}"
     T_TOKEN=""
+T_FILE=0
+    T_FILE=0
   fi
   T_HOST_URL="${T_HOST}"
   if [[ ${T_HOST} == *:* ]]; then
@@ -2496,6 +2620,7 @@ T_COMMON=443
 T_HIGH=5201
 T_WS=0
 T_TOKEN=""
+T_FILE=0
 DUR=4
 OMIT=1
 UDUR=2

@@ -1,4 +1,4 @@
- [OK  ] Latency       10.4 ms · jitter 0.1 ms · loss 0.0%
+ [OK  ] Latency       12.2 ms · jitter 4.3 ms · loss 0.0%
  [FAIL] TCP download  failed: stalled (0 Mbit/s)
  [FAIL] TCP upload    failed: stalled (0 Mbit/s)
  [OK  ] UDP ladder    clean up to: down ≥90.0 Mbit/s · up ≥90.0 Mbit/s · loss at 10M 0.0% / 0.0%
@@ -7,16 +7,14 @@
  [WARN] WebSocket     tunnel test failed: stalled (0 Mbit/s)
 
  Report ─────────────────────────────────────────────────────────
- Server       10.77.0.2 · normal profile · 67 s · 2026-12-10 21:03 +0330
- Latency      10.4 ms · jitter 0.1 ms · loss 0.0%
+ Server       10.77.0.2 · normal profile · 67 s · 2026-12-10 21:35 +0330
+ Latency      12.2 ms · jitter 4.3 ms · loss 0.0%
  TCP          down 0.00 Mbit/s · up 0.00 Mbit/s  (1 stream 0.00 Mbit/s / 0.00 Mbit/s)
  UDP clean    down ≥90.0 Mbit/s · up ≥90.0 Mbit/s  (loss < 2%)
  Path MTU     down 1400 · up 1400
 
  Grades       Gaming A   Streaming F   VPN tunnel F
 
- Best         UDP: WireGuard / Hysteria2
-              UDP is clean and not throttled on this path
  MTU          path 1400 · WireGuard tunnel MTU 1320
  MSS clamp    direct path: 1360 (path MTU - 40)
               inside WireGuard: 1280 (tunnel MTU - 40)
